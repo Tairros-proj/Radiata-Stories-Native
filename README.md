@@ -4,7 +4,7 @@ An unofficial, work-in-progress Windows x64 port. This is a **playable preview**
 
 ## Install
 
-1. Open the [latest release](https://github.com/Tairros-proj/Radiata-Stories-Native/releases/latest) and download the Windows x64 ZIP from **Assets**. The green **Code** button and GitHub’s **Source code** archives contain only this page.
+1. Open the [latest release](https://github.com/Tairros-proj/Radiata-Stories-Native/releases/latest) and download the Windows x64 ZIP.
 2. Extract the entire ZIP to a writable folder. Open **Native**.
 3. Double-click **Extract Native Assets.cmd** and select your CHD or ISO, or drag the file onto that script. Wait for the installer to finish verifying and converting the data.
 4. Double-click **Launch Radiata Stories.cmd**. You no longer need the disc image to play this installation.
