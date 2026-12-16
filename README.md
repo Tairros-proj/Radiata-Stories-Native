@@ -15,7 +15,7 @@ Supported CHDs contain a single DVD or gapless Mode 1 track. Multi-disc containe
 
 ## What works
 
-The preview covers the intro and title menu, idle and opening movies, opening story scenes, the first trial battle and its aftermath, and early castle exploration. It includes native saves and Continue. Later story progression is unfinished. See **Native/README.txt** for controls, current features and limitations.
+The preview covers story progress for everything up to, but not including, the escort mission after Earth Valley. See **Native/README.txt** for controls, current features and limitations.
 
 ## Files and repairs
 
@@ -23,7 +23,3 @@ The preview covers the intro and title menu, idle and opening movies, opening st
 - Run **Extract Native Assets.cmd** again to restore missing files. It stops if existing files have changed. Back them up and move them out of **data/Original** before retrying.
 - Put replacements in **data/Custom** using the same relative paths. See **ASSET GUIDE.txt** for details.
 - Back up **saves** and **settings.txt** before changing installations. Do not redistribute your disc image or the generated game data.
-
-
-## Current Progress Point
-Game currently runs up until the end of Earth Valley prior to the Escort Mission
