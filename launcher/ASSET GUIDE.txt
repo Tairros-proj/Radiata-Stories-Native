@@ -1,0 +1,216 @@
+RADIATA STORIES - ASSET GUIDE
+
+Original uses only the built-in files in data/Original. Custom uses the
+same automatic GPU enhancements and lets you override individual files from
+data/Custom. Choose New Game > Settings Menu > Textures. The choice is
+saved in settings.txt and applies to intro restarts and future launches.
+
+REPLACE ONE FILE
+
+For example, to change the title logo:
+
+  1. Open data/Original/Textures/Menu/title-logo.png in your editor.
+  2. Save a separate copy as data/Custom/Textures/Menu/title-logo.png.
+  3. In New Game > Settings Menu > Textures, choose Custom.
+
+These paths start at the Native folder. Do not change data/Original. Keep
+every subfolder and filename the same under data/Custom. No import tool,
+rebuild, catalog edit or ISO is needed. Restart after making changes.
+Missing files fall back to data/Original. An invalid override reports an
+error instead of silently falling back. Remove your override from Custom
+or select Original to use the built-in file again.
+
+If you previously used data/Remaster, both current modes ignore that folder.
+You can copy individual replacements to the matching data/Custom paths.
+Check for existing Custom files first. No old artwork is moved automatically.
+
+ART FORMAT
+
+Use ordinary PNGs with straight (not premultiplied) alpha. Higher dimensions
+are read automatically and uploaded once to persistent Direct3D textures.
+Keep the original aspect ratio, atlas layout, transparent margins, and sprite
+positions. Prefer whole-number upscales for atlases; do not move or repack
+their elements. For example, a 512x256 image can become 2048x1024.
+Original RGB and authored transparency are preserved exactly by the loader.
+Artist overrides use normal 8-bit PNG transparency, not PS2 alpha conventions.
+
+Current limits: 8192 pixels per axis (including 8192x8192 PNGs).
+The frontend reads image metadata first and decodes textures as needed. Scene
+meshes/particles release CPU source pixels after persistent GPU upload. There
+is no longer a 512 MiB sum-of-all-images limit on the native scene catalog.
+An 8192x8192 RGBA texture costs 256 MiB of GPU memory; three cost 768 MiB.
+UI/font/card handles may retain CPU pixels; their live CPU budget is 4 GiB per
+catalog, with a free-memory check before decoding. This is not a promise that
+every machine can hold an entire scene of 8K images. Reduce overrides if the
+GPU cannot allocate them. Integrated graphics use this same Direct3D path.
+PNG file size on disk is not its GPU memory cost: width x height x 4 is.
+
+Both modes choose the internal GPU render scale automatically, up to 6x the
+640x448 logical canvas in each dimension (3840x2688). The scale can drop
+under sustained load. This is independent of texture dimensions: you can use
+original-sized textures, 2K, 4K or 8K replacements. A larger source image
+does not force a larger render target, and GPU scaling does not create or
+rewrite texture files.
+
+RESOURCE LAYOUT (same paths under data/Original and data/Custom)
+
+Textures/Intro/       Murals, clouds, feathers, sketches, prologue text
+Textures/Menu/        Title logo, glow, menu text, credits
+Textures/Effects/     Light shafts, smoke, particle atlases
+Textures/UI/          Square Enix logo, UI frames, message atlases
+Scenes/Intro/         Native intro scene and animation data (.rscene)
+Scripts/Title/        Native title/menu script data (.rscript)
+Audio/Music/          Authored looping title.wav
+Audio/Effects/        menu-move.wav, menu-confirm.wav, menu-invalid.wav
+Movies/              idle.pss and opening.pss (shared native MPEG/CSI playback)
+Textures/UI/Fonts/   menu.png: extracted original font atlas, replaceable PNG
+Config/              Texture, media, and startup-card catalogs
+Config/title-menu.txt Mouse item/script bindings; uses actual scene label bounds
+Config/newgame-menu.txt Nested native menu pages, labels, descriptions and actions
+Config/menu-font.txt Bitmap-font glyph UVs and advance widths
+Config/newgame-textures.txt New Game UI texture mappings (same profile fallback)
+Config/newgame-flow.txt Opening-movie and story sequence entry points
+
+Textures/Combat/HUD/  Battle meters, fills, target and damage digits
+Textures/Combat/Effects/  Hit flashes, trails and other battle artwork
+Textures/Postcombat/  Additional material textures for the post-trial story
+Scenes/Precombat/     Pre-fight exchange
+Scenes/Postcombat/    Aftermath, waiting room and selection results
+Combat/               Shared battle data, models, motions and effects
+
+Some extracted texture atlases contain multiple elements or unused messages.
+They keep their authored layout for fidelity; their friendly filenames do not
+imply every element is currently displayed. asset-index.json records stable
+logical paths and original extraction IDs for traceability, outside your art.
+Do not rename files. See Config/textures.txt for the intro, or the matching
+Config/*-scene-textures.txt catalog for the scene you want to change.
+
+THE SHARED FRAMEWORK
+
+Scenes, scripts, PNGs, music, effects, and movies all use the same profile
+resolver. An override can affect multiple scenes if they share that asset.
+Data replacements must remain valid for their native handlers (e.g.
+music retains its authored WAV loop; movie replacement formats are below).
+Config replacement is advanced and not necessary for ordinary art overrides.
+An existing but invalid replacement reports an error instead of quietly hiding
+it by falling back. Paths cannot escape their selected asset folder.
+
+8K VIDEO REPLACEMENTS
+
+Keep the filename stem and place a local SDR MP4, MKV or WebM under
+data/Custom/Movies. No Config edit is needed. Examples:
+  data/Custom/Movies/idle.mp4
+  data/Custom/Movies/opening.mkv
+These replace data/Original/Movies/idle.pss or opening.pss respectively. A PSS
+override also remains supported. Keep exactly ONE format per movie;
+ambiguous replacements are reported rather than picked arbitrarily.
+
+Standard-media replacements use a separate native FFmpeg player with video up
+to 8192 pixels per axis (7680x4320 UHD 8K is supported), and an embedded audio
+track. Keep timestamps continuous and starting at video time zero. PCM is
+converted to 48 kHz stereo and remains the playback clock. Esc/skip confirmation,
+pause and return/restart follow the existing shared movie owner. A silent
+movie still needs an audio track containing silence. HDR/PQ/HLG require an
+offline SDR conversion; this build does not implement HDR tone mapping.
+
+Original PSS/CSI files still use the accepted original decoder and sound path.
+The replacement decoder is currently CPU-based with Direct3D presentation,
+not NVIDIA-specific. Decoding 8K is supported, but full-speed 8K playback is
+hardware/codec dependent and is not guaranteed. Picture buffering is bounded
+to 384 MiB plus a working picture, codec buffers and GPU presentation textures.
+There is no automatic downscale of replacement images or decoded video.
+
+SAFETY / UPDATES
+
+Program files and data/Original are integrity-checked. Keep the entire Native
+folder together when moving to another PC. User overrides under data/Custom,
+any old data/Remaster files and settings.txt are not packaged as owned files.
+The updater preserves them. No extraction or developer tools are required.
+
+MOUSE FRAMEWORK
+
+Menu hit regions follow the 640x448 scene canvas through window resizing and
+letterboxing. The title menu projects its actual label meshes using the same
+camera calculation as the renderer; replacing art does not break mouse areas.
+Future native menus register their item IDs/bounds and consume the shared
+focus, activate, back and scroll actions. They must not add global hooks or
+independent click-to-key injectors. The common script adapter preserves each
+menu's own animations, sound cues and timing. See src/native_frontend/MENU_INPUT.txt
+in the development project for the integration contract.
+
+NATIVE STORY AND BATTLE
+
+The story after the opening movie covers Jack's home, sparring, farewell,
+journey and arrival at the arena. The pre-fight exchange leads to the first
+playable battle. Its outcome starts event 500/3: Jack's defeat, the waiting
+room conversation and selection results. Event 500/4, free-roaming gameplay
+and Continue/save loading are not connected yet.
+
+Extracted actor models and textures now use matching, clean profile paths:
+Scenes/Actors/actor-0001.rscene and Textures/Actors/actor-0001/texture-00.png,
+with the same pattern for actors 0006 and 0007. Actor 0001 is Jack. His eye
+and surrounding skin palettes are separate ordinary PNG resources. Copy a PNG
+to the identical path under data/Custom to prepare replacement
+art. Original PNG alpha is expanded losslessly for normal image editors.
+Dialogue/opening.rdialogue contains typed native text/speaker/cue references,
+not source archives.
+
+New actor art is grouped under Textures/Actors/actor-NNNN/ and, where needed,
+model-NN/. Location art is under Textures/Locations/map-0384/ and map-0135/.
+Config/opening-scene-textures.txt and asset-index.json list the exact paths.
+Previously published Jack/Ridley/Ganz texture paths are reused when the
+original image is identical, preserving replacement art at those paths.
+An 8K replacement may use the same PNG path; 2K, 4K and original dimensions
+also work. Memory requirements still depend on how much high-resolution art
+is resident at once. Original and Custom share all these logical paths.
+
+Scenes/Motions/actor-0006/event-1401/clip-001.rmotion (through clip-007) and
+Scenes/Motions/actor-0007/event-1401/clip-001.rmotion (through clip-008) are
+native curve-only development motion banks. The full opening event uses the
+new Scenes/Opening/Motions/actor-NNNN/model-NN/ bank instead. It binds curves
+by actor-local bone names and reuses the GPU model and textures.
+Config/opening-motions.txt maps named motion requests to those files.
+The native motion handler supports queued gestures/idle returns, repeat counts,
+clip ranges/speed and captured-pose transitions. Scenes/Events/Opening/motion-*.rscript
+and Config/opening-motion-spans.txt hold source-contiguous development components,
+not the full event. The linked runtime event is Scenes/Opening/event.rscript,
+with Config/opening-cast-motions.txt, opening-models.txt and the shared movement,
+facial-expression, speech-marker and camera handlers.
+Audio/Voice/opening/line-001.wav through line-013.wav are extracted one-shot
+48 kHz, stereo, signed 16-bit speech. Config/opening-voices.txt maps dialogue
+voice IDs to them. Replacement speech must retain this PCM format and contain
+no looping metadata; dialogue completion follows its actual audio duration.
+Config/dialogue-font.txt maps the original font atlas's Unicode glyphs for
+dialogue. The existing menu font and artwork remain unchanged.
+
+Dialogue/opening.rlayout adds source-positioned subtitle glyphs, line anchors,
+Q12 sizing, colors and typed actor/name-window descriptors. It is tied to the
+exact text in opening.rdialogue. Speaker names are extracted into
+Dialogue/speakers.rnames and bound by Config/opening-speakers.txt. The common
+name-strip skin is Textures/UI/Dialogue/speaker-strip.png; replace that same
+path in data/Custom, retaining its aspect ratio. Higher-resolution
+versions use the same normalized UVs and source-sized layout. The shared
+native window handler owns reveal/fade/close and two-slot speaker transitions.
+
+COMPLETE NEW GAME PROLOGUE RESOURCE GROUP
+
+The post-movie sequence now includes home, sparring, farewell, journey,
+arrival and the arena, in that order. The active scene has 270 PNG textures.
+Existing actor/arena texture names are preserved. New map/prop/costume art is
+under Textures/Opening/Prologue/; asset-index.json records the same paths and
+original dimensions. Copy replacements to the identical relative path under
+data/Custom. Original artwork and all user overrides remain
+separate. Higher-resolution artwork uses the same normalized UV coordinates.
+
+Audio/Voice/Opening/event-013/, event-015/ and event-017/ contain the preceding
+34 lines. The existing 13 arena line paths remain unchanged. All 47 entries
+are in Config/opening-voices.txt; native dialogue, speech markers and window
+handlers share the same bindings. Music/effects are preconverted PCM assets.
+Config/opening-environment.txt contains resident per-map day-clock color and
+opacity curves; it does not change the title intro or movie renderer.
+
+Config/precombat-voices.txt and Config/postcombat-voices.txt list the
+additional clips under Audio/Voice/Precombat/ and Audio/Voice/Postcombat/.
+The same rules for replacement speech apply. If changing the timing or
+expressions, note that speech markers and subtitle layouts are separate
+from the WAV files. See the matching Config and Dialogue catalogs.

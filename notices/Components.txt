@@ -1,0 +1,27 @@
+Radiata Stories Native — preview-2026.12.18
+https://github.com/Tairros-proj/Radiata-Stories-Native/tree/preview-2026.12.18
+
+Original project code: GNU General Public License, version 3 only.
+See LICENSE in the source or Radiata-Stories-Native.txt in the Windows package.
+The game, disc data and artwork are NOT licensed or distributed by this project.
+
+Third-party code and libraries retain their own notices:
+- Adapted audio and media components under src/audio come from the project's
+  PS2Recomp runtime tree. See PS2Recomp.txt. This port builds those components
+  separately from guest execution and generates synthesis sources locally.
+- Format research and adapted algorithms: see Formats.txt.
+- raylib: https://github.com/raysan5/raylib (see raylib.txt).
+- SDL: https://github.com/libsdl-org/SDL (see SDL2.txt and SDL3.txt).
+- CHD reader and miniz: see libchdr-NOTICES.txt or libchdr.txt.
+- This software uses dynamically linked libraries from the FFmpeg project
+  under LGPL version 2.1 or later. See FFmpeg-LGPL-2.1.txt.
+  The shared libraries are replaceable. The reference build uses the unmodified
+  System233 Windows amd64 LGPL shared distribution n7.1-241205.
+  https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/n7.1-241205
+  https://github.com/FFmpeg/FFmpeg/tree/n7.1
+  https://ffmpeg.org/
+
+Changes in the December 18, 2026 source distribution include standalone
+build paths, disc-based audio source generation and a separate extractor.
+The Windows release uses the same game sources. Dependencies are installed
+separately for a source build.
