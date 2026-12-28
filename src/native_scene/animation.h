@@ -43,7 +43,7 @@ public:
     void enable(double at,size_t node,bool visible,bool descendants=false);
     void enableDraws(double at,bool visible);
     void opacity(double at,size_t node,float value);
-    void tint(double at,size_t node,Vec4 value);
+    void tint(double at,size_t node,Vec4 value,double duration=0);
     void stopMotion(double at,size_t actor);
     void position(double at,size_t node,Vec3 value);
     void positionCurve(double at,size_t node,Vec3 first,Vec3 last,float duration);
@@ -116,11 +116,13 @@ public:
     void bindWaypoints(const std::string& key,size_t actor,const std::string& graph,WaypointPath path);
     void prepareWaypoints(double at,const std::string& key);
     void startWaypoints(double at,size_t actor);
+    void suspendWaypoints(double at,size_t actor,bool hold);
     void stopWaypoints(double at,size_t actor);
     bool waypointsComplete(size_t actor)const;
     AimController& aim(){return aim_;}
     const AimController& aim()const{return aim_;}
     void updateAim(double at);
+    Frame evaluateWithAimUpdate(double at);
     void advanceMotions(double at);
     // Long-running gameplay has no backwards seeking. Preserve the sample
     // immediately before the oldest retained tick for interpolation.
@@ -152,7 +154,11 @@ private:
     std::vector<Clock> timeline_;
     std::vector<std::vector<Clock>> clocks_;
     std::vector<std::vector<Gate>> gates_;
-    struct Tint {double at;Vec4 value;};
+    struct Tint {
+        double at,duration;
+        Vec4 from,value;
+        Vec4 sample(double tick)const;
+    };
     std::map<size_t,std::vector<Tint>> tints_;
     std::vector<std::vector<Placement>> positions_,rotations_;
     std::vector<std::vector<Placement>> scales_;
@@ -190,7 +196,10 @@ private:
     std::map<size_t,GraphPlayback> graphOwners_;
     std::map<size_t,MotionOwner> motionOwners_;
     struct PathBinding {size_t actor;std::string graph;WaypointPath path;};
-    struct MovementOwner {std::string graph;WaypointFollower follower;double tick=0;RootMotionDelta accumulated;};
+    struct MovementOwner {
+        std::string graph;WaypointFollower follower;double tick=0;RootMotionDelta accumulated;
+        bool suspended=false;
+    };
     std::map<std::string,PathBinding> waypointPaths_;
     std::map<size_t,MovementOwner> movements_;
     std::vector<bool> authoredTransforms_;

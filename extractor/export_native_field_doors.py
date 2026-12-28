@@ -186,8 +186,8 @@ def export(maps, out):
     print(f'{len(entries)} scripted field doors, {len(set(r["sound"] for r in entries))} sound bindings')
 
 
-def door_catalog(entries, automatic=None):
-    version = 2 if automatic is None else 3
+def door_catalog(entries, automatic=None, entry=None):
+    version = 4 if entry is not None else (2 if automatic is None else 3)
     lines = [f'RADIATA_FIELD_DOORS_V{version} {len(entries)} "Actor/1:0"']
     for r in entries:
         values = (r['map'], r['trigger'], q(r['node']), q(motion(r['clip'])), *r['stand'],
@@ -201,4 +201,18 @@ def door_catalog(entries, automatic=None):
                       *r['markers'], *r['sound'], r['volume'], len(r['faces']))
             lines.append(' '.join(map(str, values)))
             lines.extend(' '.join(format(x, '.9g') for x in face) for face in r['faces'])
+    if entry is not None:
+        require(automatic is not None,'Missing automatic gate section')
+        lines.append(str(len(entry)))
+        for r in entry:
+            values=(r['map'],q(r['node']),*r['markers'],r['opens'],r['shuts'],*r['sound'],r['volume'],q(r['source']))
+            lines.append(' '.join(map(str,values)))
     return ('\n'.join(lines)+'\n').encode()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--maps', type=Path, default=WORK)
+    parser.add_argument('--output', type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    export(args.maps, args.output)

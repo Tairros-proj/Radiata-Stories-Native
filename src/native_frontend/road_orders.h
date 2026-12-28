@@ -48,7 +48,7 @@ struct RoadOrders {
         unsigned actor=0,model=0,slot=0,duration=0;
         float distance=0;
         std::string path;
-        struct Hit {unsigned at,index,kind;float power;unsigned sound;};
+        struct Hit {unsigned at,index,kind;float power;unsigned sound,flags=0;};
         struct Sound {unsigned at,selector,id,gain;};
         std::vector<Hit> hits;
         std::vector<Sound> cues;
@@ -91,7 +91,8 @@ struct RoadOrders {
         }
         check(!(in>>tag));
         std::ifstream script(assets.resolve("Config/ally-volty.txt").path);
-        check(bool(script>>tag>>count)&&tag=="RADIATA_ALLY_VOLTY_V2"&&count&&count<=304);
+        check(bool(script>>tag>>count)&&(tag=="RADIATA_ALLY_VOLTY_V3"||tag=="RADIATA_ALLY_VOLTY_V2")&&count&&count<=304);
+        const bool reactionFlags=tag=="RADIATA_ALLY_VOLTY_V3";
         while(count--){
             Blast b;unsigned sounds;
             check(bool(script>>b.actor>>b.model>>b.slot>>b.duration>>b.distance>>std::quoted(b.path)>>n>>sounds)
@@ -102,6 +103,7 @@ struct RoadOrders {
             for(auto& h:b.hits){
                 check(bool(script>>h.at>>h.index>>h.kind>>h.power>>h.sound)&&h.at>=prev&&h.at<b.duration&&
                       (h.kind==1||h.kind==4||h.kind==5)&&h.power>0&&h.power<=9999);
+                if(reactionFlags)check(bool(script>>h.flags)&&h.flags<=255);
                 prev=h.at;
             }
             b.cues.resize(sounds);

@@ -32,7 +32,7 @@ void RoadPopulation::readPlacements(std::istream& in){
         Agent a;auto& d=a.data;unsigned count;auto& p=d.pose.position;
         valid(bool(in>>d.map>>d.actor>>d.model>>p[0]>>p[1]>>p[2]>>d.pose.yaw>>d.flag>>d.begin>>d.end
                 >>d.music>>d.formation>>count>>d.radius>>d.arena)&&d.actor&&d.model&&d.map&&d.flag<65536&&d.begin<1440&&d.end<=1440&&
-              count<=16&&(!count||(d.music&&d.formation&&d.flag))&&unique.emplace(d.map,d.actor).second);
+              count<=16&&(!count||(d.music&&d.formation))&&unique.emplace(d.map,d.actor).second);
         for(float v:p)valid(std::isfinite(v)&&std::abs(v)<1e6);
         d.enemies.resize(count);
         for(auto& e:d.enemies)valid(bool(in>>e.id>>e.marker>>e.level>>e.model>>e.leader>>e.divisor>>e.chance)&&
@@ -240,7 +240,9 @@ void RoadPopulation::load(const std::filesystem::path& path,const std::filesyste
     valid(bool(pop>>token>>n)&&token=="RADIATA_ROAD_POPULATIONS_V1"&&n<=256);
     while(n--){
         unsigned shuffle,refill,count;Pool pool;
-        valid(bool(pop>>pool.id>>shuffle>>refill>>count>>pool.active)&&count<=256&&pool.active<=count&&shuffle==1&&!refill);
+        // A fixed, fully occupied pool has no random choice (e.g. Dova 470).
+        valid(bool(pop>>pool.id>>shuffle>>refill>>count>>pool.active)&&count&&count<=256&&
+              pool.active&&pool.active<=count&&(shuffle==1||(!shuffle&&pool.active==count))&&!refill);
         pool.options.resize(count);
         for(auto& f:pool.options)valid(bool(pop>>f)&&f&&f<=65535);
         pools_.push_back(std::move(pool));
@@ -393,7 +395,7 @@ void RoadPopulation::enter(scene::AnimationController& anim,uint64_t tick,const 
     }
     for(auto& p:workProps_)if(p.map==mesh.map())p.place(anim,tick);
     lastSecond_=-1;
-    schedule(anim,tick,mesh.map(),state,player);
+    schedule(anim,tick,mesh,state,player);
 }
 bool RoadPopulation::Exclusion::matches(const FieldProgress& state)const{
     const auto it=state.counters.find(FieldProgress::storyKey(flag));
@@ -415,7 +417,8 @@ RoadPopulation::Assignment RoadPopulation::assignment(size_t node,uint32_t map,c
     for(const auto& gate:exclusions_)if(gate.node==node&&gate.matches(state))return Assignment::Elsewhere;
     return Assignment::Normal;
 }
-void RoadPopulation::schedule(scene::AnimationController& anim,uint64_t tick,uint32_t map,const FieldProgress& state,scene::Vec3 player){
+void RoadPopulation::schedule(scene::AnimationController& anim,uint64_t tick,const scene::FieldMesh& mesh,const FieldProgress& state,scene::Vec3 player){
+    const auto map=mesh.map();
     const auto& clock=state.clock;
     const int seconds=(clock[1]*60+clock[2])*60+clock[3];
     // The motion clock can finish even with a paused field clock (dialogue).
@@ -461,6 +464,11 @@ void RoadPopulation::schedule(scene::AnimationController& anim,uint64_t tick,uin
         }
         if(d.radius&&std::hypot(gap(d.pose.position,player),d.pose.position[1]-player[1])<=d.radius)continue;
         a.position=d.pose.position;a.active=true;a.running=false;a.fleeStart=0;
+        // Keep EVD's raw exclusion vector above. A ground encounter needs
+        // a supported pose before testing vertical pursuit range, not just
+        // after its first step. Do not project flyers or off-mesh scenery.
+        if(!a.flightStride&&!d.enemies.empty()&&mesh.contains(a.position))
+            a.position=mesh.move(a.position,{});
         anim.selectModel(tick,a.node,d.model);anim.enable(tick,a.node,true);
         anim.position(tick,a.node,a.position);anim.rotation(tick,a.node,{0,d.pose.yaw,0});
         if(a.flightStride){
@@ -563,11 +571,13 @@ void RoadPopulation::react(scene::AnimationController& anim,uint64_t tick,uint32
     }
 }
 void RoadPopulation::retire(scene::AnimationController& anim,uint64_t tick,const RoadEncounter& e){
-    for(auto& a:agents_)if(a.active&&a.data.flag==e.flag){anim.enable(tick,a.node,false);a.active=false;}
+    for(auto& a:agents_)if(a.active&&(e.flag?a.data.flag==e.flag:&a.data==&e)){
+        anim.enable(tick,a.node,false);a.active=false;
+    }
 }
 const RoadEncounter* RoadPopulation::advance(scene::AnimationController& anim,uint64_t tick,const scene::FieldMesh& mesh,
                                             const FieldProgress& state,const scene::Vec3& player,bool engage,float facingYaw){
-    schedule(anim,tick,mesh.map(),state,player);
+    schedule(anim,tick,mesh,state,player);
     auto contact=[&](Agent& a){
         const auto toward=std::atan2(player[0]-a.position[0],player[2]-a.position[2]);
         a.data.rearAngle=std::abs(std::remainder(toward-facingYaw,6.283185307f))*57.2957795f;

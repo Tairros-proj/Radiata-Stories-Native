@@ -41,6 +41,7 @@ struct Life {
     // Integer samples survive catch-up draws; moving a projectile must not
     // drag old smoke births to its final position.
     std::vector<std::pair<uint64_t,Matrix>> path;
+    std::optional<size_t> socket;
 };
 struct Slot {
     size_t base;
@@ -57,6 +58,7 @@ struct Asset {
 };
 struct Swing {
     std::string motion;
+    unsigned duration=0;
     size_t owner=0,anchor=0;
     float start=0,detach=0;
     Matrix local{};
@@ -76,12 +78,14 @@ struct CombatEffects::Impl {
         Matrix transform{};
         unsigned follow=0,actor=0,clip=0,start=0,releaseFollow=0;
         std::vector<Cue> cues;
-        Matrix anchor(Vec3 p,float yaw)const{
-            return store(matrix(transform)*XMMatrixRotationY(yaw)*XMMatrixTranslation(p[0],p[1],p[2]));
+        Matrix anchor(Vec3 p,float yaw,float roll=0)const{
+            auto m=matrix(transform);
+            if(roll)m=m*XMMatrixRotationZ(roll);
+            return store(m*XMMatrixRotationY(yaw)*XMMatrixTranslation(p[0],p[1],p[2]));
         }
     };
     std::map<unsigned,Cast> casts;
-    struct Track {Cast* cast;Life* life;};
+    struct Track {Cast* cast;Life* life;float roll=0;};
     std::map<uint64_t,Track> tracks;
     std::multimap<uint64_t,Cue> pending;
     uint64_t next=0;
@@ -114,8 +118,12 @@ struct CombatEffects::Impl {
             const auto owner=std::find_if(a.clip.emitters.begin(),a.clip.emitters.end(),
                 [&](const auto& e){return int(e.node)==channel.node;});
             if(owner==a.clip.emitters.end())continue;
-            require(channel.axis<=8&&channel.dimensions==1&&channel.cubic,"Invalid cast birth controller");
-            if(channel.axis<3){
+            require(channel.axis<=14&&channel.dimensions==1&&channel.cubic,"Invalid cast birth controller");
+            if(channel.axis>=9){
+                require(owner->velocity.mode==1,"Invalid vector velocity controller");
+                channel.property=channel.axis<12?scene::Property::BirthVelocity:scene::Property::BirthSpread;
+                channel.axis=(channel.axis-9)%3;
+            }else if(channel.axis<3){
                 require(owner->velocity.mode==2&&owner->shape==0,"Invalid cone controller");
                 channel.property=scene::Property::BirthCone;
             }else if(channel.axis<6){
@@ -133,7 +141,7 @@ struct CombatEffects::Impl {
         }
         const auto& clip=a.clip;
         require(!clip.motionOnly&&clip.ticksPerSecond==world.ticksPerSecond&&!clip.nodes.empty()&&
-                (!clip.meshes.empty()||!clip.emitters.empty())&&nodes+clip.nodes.size()*capacity<=2048&&meshes+clip.meshes.size()<=512,
+                (!clip.meshes.empty()||!clip.emitters.empty())&&nodes+clip.nodes.size()*capacity<=2560&&meshes+clip.meshes.size()<=512,
                 "Invalid combat effect model");
         // Only one copy of each mesh/texture is uploaded. Simultaneous
         // instances have separate transforms, emission clocks and pools.
@@ -240,6 +248,16 @@ CombatEffects::CombatEffects(const AssetProfiles& assets,scene::Scene& world,con
     auto& s=*impl_;unsigned count=0;
     auto in=catalog(assets,casts,"RADIATA_CAST_EFFECTS_V1",count);
     require(count!=0,"Missing cast catalog");
+    std::map<unsigned,unsigned> pools;
+    if((in>>std::ws).peek()=='R'){
+        std::string version;
+        unsigned n;
+        require(bool(in>>version>>n)&&version=="RADIATA_CAST_POOLS_V1"&&n<=count,"Invalid volley pools");
+        while(n--){
+            unsigned key,slots;
+            require(bool(in>>key>>slots)&&slots&&slots<=64&&pools.emplace(key,slots).second,"Invalid volley size");
+        }
+    }
     for(unsigned i=0;i<count;++i){
         unsigned key,duration,release,n;
         std::string first,last;
@@ -254,7 +272,7 @@ CombatEffects::CombatEffects(const AssetProfiles& assets,scene::Scene& world,con
                 (c.follow<=duration||(c.actor&&c.clip&&c.follow<=3600))&&n<=32,
                 "Invalid cast controls");
         require(!(key>>16)||c.actor==(key>>16),"Mismatched cast owner");
-        const unsigned capacity=c.actor?8:4;
+        const unsigned capacity=std::max(c.actor?8u:4u,pools.contains(key)?pools.at(key):0u);
         c.body=&s.bind(world,assets,first,duration,capacity,billboard);
         // An interrupted attachment can release before a prior release fades.
         if(release)c.burst=&s.bind(world,assets,last,release,release>duration?capacity*2:capacity,billboard);
@@ -279,18 +297,29 @@ CombatEffects::CombatEffects(const AssetProfiles& assets,scene::Scene& world,con
         require(!(in>>extra),"Trailing cast effects");
     }
 }
-uint64_t CombatEffects::cast(unsigned actor,uint64_t tick,Vec3 position,float yaw,bool tracked,unsigned owner){
+void CombatEffects::onset(unsigned actor,uint64_t tick,size_t socket){
+    auto& s=*impl_;
+    const auto it=s.casts.find(actor);
+    if(it==s.casts.end())return;
+    const auto& c=it->second;
+    for(auto cue:c.cues)s.pending.emplace(tick+cue.frame,cue);
+    if(auto* life=s.start(*c.body,tick,c.transform)){
+        life->socket=socket;
+        ++s.counts.casts;
+    }
+}
+uint64_t CombatEffects::cast(unsigned actor,uint64_t tick,Vec3 position,float yaw,bool tracked,unsigned owner,float roll){
     auto& s=*impl_;auto it=s.casts.find(actor|(owner<<16));
     if(owner&&it==s.casts.end())it=s.casts.find(actor);
     if(it==s.casts.end())return 0; // non-rendered contact tracker
     auto& c=it->second;
     for(auto cue:c.cues)s.pending.emplace(tick+cue.frame,cue);
-    auto life=s.start(*c.body,tick,c.anchor(position,yaw));
+    auto life=s.start(*c.body,tick,c.anchor(position,yaw,roll));
     if(!life)return 0;
     ++s.counts.casts;
     if(!tracked)return 0;
     life->end=UINT64_MAX;
-    s.tracks.emplace(++s.next,Impl::Track{&c,life});
+    s.tracks.emplace(++s.next,Impl::Track{&c,life,roll});
     return s.next;
 }
 uint64_t CombatEffects::track(uint64_t id,uint64_t tick,Vec3 position,float yaw,bool end,bool burst,
@@ -298,8 +327,8 @@ uint64_t CombatEffects::track(uint64_t id,uint64_t tick,Vec3 position,float yaw,
     if(!id)return 0;
     auto& s=*impl_;auto it=s.tracks.find(id);
     if(it==s.tracks.end())return 0;
-    auto [c,life]=it->second;
-    const auto anchor=c->anchor(position,yaw);
+    auto [c,life,roll]=it->second;
+    const auto anchor=c->anchor(position,yaw,roll);
     if(!end){
         life->path.emplace_back(tick,anchor);
         return id;
@@ -405,7 +434,12 @@ void CombatEffects::bindAttacks(const AssetProfiles& assets,scene::Scene& world,
         capacity=std::max({3u,capacity,active});
     }
     for(auto& l:layers){
-        l.swing.asset=&s.bind(world,assets,l.path,l.duration,capacities.at(l.path),l.billboard);
+        l.swing.duration=l.duration;
+        // A shared effect may be stopped by different owners at different
+        // times. Its asset stays shared; the lifetime belongs to this cue.
+        auto found=s.assets.find(l.path);
+        l.swing.asset=found!=s.assets.end()?&found->second:
+            &s.bind(world,assets,l.path,l.duration,capacities.at(l.path),l.billboard);
         s.swings.push_back(std::move(l.swing));
     }
 }
@@ -446,6 +480,7 @@ void CombatEffects::advanceAttacks(const scene::AnimationController& animation,u
         if(playing&&clock>=swing.start&&swing.launched!=generation){
             swing.launched=generation;
             if(auto life=s.start(*swing.asset,tick,swing.local)){
+                life->end=tick+swing.duration;
                 life->generation=generation;life->swing=&swing;++s.counts.swings;
             }
         }
@@ -501,6 +536,10 @@ void CombatEffects::apply(scene::Frame& frame,const scene::Scene& world,size_t c
         if(after==slot.history.begin())continue;
         const auto& life=*std::prev(after);if(tick>=life.end)continue;
         auto anchor=matrix(life.anchor);
+        if(life.socket){
+            const auto& joint=frame.hierarchy.at(*life.socket);
+            anchor*=XMMatrixTranslation(joint[12],joint[13],joint[14]);
+        }
         if(!life.path.empty()){
             auto next=std::upper_bound(life.path.begin(),life.path.end(),tick,
                 [](uint64_t time,const auto& sample){return time<sample.first;});

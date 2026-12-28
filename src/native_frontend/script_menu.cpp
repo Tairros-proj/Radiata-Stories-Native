@@ -1,4 +1,5 @@
 #include "script_menu.h"
+#include "native_menu.h"
 #include "camera.h"
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,69 @@ ScriptMenu::ScriptMenu(const scene::Scene& scene,const std::filesystem::path& pa
         for(auto& p:b.padding)if(!(in>>p)||!std::isfinite(p)||p<0||p>64)throw std::runtime_error("Invalid menu item padding");bindings_.push_back(b);
     }
     if(in>>name)throw std::runtime_error("Trailing native menu binding");
+}
+void addSettingsCaption(scene::Scene& data,const BitmapFont& font,gpu::TextureAssets& textures){
+    // The US title has all five authored cursor stops (1,2,3,2,1) but
+    // only two English caption quads. Build the missing one in scene space,
+    // so the native fade, highlight, projection and pointer all see it.
+    using scene::Property;
+    const auto first=data.find("TitleCaption1"),second=data.find("TitleCaption2");
+    const auto cursor=data.find("EVA_CuMove");
+    const auto added=int32_t(data.nodes.size());
+    auto node=data.nodes[second];
+    const auto& source=data.meshes.at(node.mesh);
+    const auto& verts=source.vertices;
+    if(verts.size()!=4||node.parent!=int32_t(data.find("EVA_TitleCursol")))
+        throw std::runtime_error("Unexpected title label geometry");
+    const float spacing=node.position[1]-data.nodes[first].position[1];
+    data.nodes[node.parent].position[1]-=spacing;
+    node.name="TitleCaption3";
+    node.position[1]+=spacing;
+    node.mesh=int32_t(data.meshes.size());
+    std::vector<scene::Channel> extra;
+    for(auto& ch:data.channels){
+        if(ch.node==cursor&&ch.property==Property::Position&&ch.keys.size()==5){
+            // Keep the third row clear of the credits.
+            if(ch.dimensions==3)ch.keys[2].value[1]=ch.keys[0].value[1]+2*spacing;
+            else if(ch.axis==1)ch.keys[2].value[0]=ch.keys[0].value[0]+2*spacing;
+        }
+        if(ch.node!=second)continue;
+        auto copy=ch;
+        copy.node=added;
+        if(ch.property==Property::Color&&ch.keys.size()==5){
+            ch.keys[2].value=ch.keys[0].value;
+            copy.keys[1].value=copy.keys[3].value=copy.keys[0].value;
+        }
+        extra.push_back(std::move(copy));
+    }
+    data.channels.insert(data.channels.end(),extra.begin(),extra.end());
+    scene::Mesh label;
+    label.id="pc-settings-caption";label.texture="pc-title-font";
+    label.material=source.material;
+    std::vector<scene::CanvasSprite> cells;
+    font.append(cells,"Settings",0,0,1,640,{1,1,1,1});
+    textures.bindShared(label.texture,cells.front().texture);
+    const float length=cells.back().bounds[2];
+    for(const auto& cell:cells){
+        const auto base=uint32_t(label.vertices.size());
+        for(const auto& v:verts){
+            const bool right=v.uv[0]>verts[2].uv[0],bottom=v.uv[1]>verts[1].uv[1];
+            auto point=v;
+            const auto u=cell.bounds[right?2:0]/length;
+            point.position[2]=std::lerp(verts[2].position[2],verts[0].position[2],.03f+.92f*u);
+            point.position[1]=v.position[1]*1.25f-1.2f;
+            point.uv={cell.uv[right?2:0],cell.uv[bottom?3:1]};
+            label.vertices.push_back(point);
+        }
+        for(auto i:source.indices)label.indices.push_back(base+i);
+    }
+    data.meshes.push_back(std::move(label));
+    data.nodes.push_back(std::move(node));
+}
+void ScriptMenu::bindSettingsCaption(){
+    if(bindings_.size()!=2||bindings_[0].id!=0||bindings_[1].id!=1)
+        throw std::runtime_error("Incompatible title caption layout");
+    bindings_.push_back({2,scene_.find("TitleCaption3"),bindings_.back().padding});
 }
 void ScriptMenu::clear(){target_.reset();activate_=backPending_=false;button_=sent_=0;}
 void ScriptMenu::reset(){clear();entered_=active_=false;++context_;pointer.layout(context_,{},false,false);}

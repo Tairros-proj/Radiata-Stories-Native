@@ -1,5 +1,6 @@
 #pragma once
 #include "story_scene.h"
+#include "field_bag.h"
 #include "combat_hud.h"
 #include "combat_visuals.h"
 #include "combat_boundary.h"
@@ -36,14 +37,17 @@ namespace radiata::frontend {
 class RoadBattle {
 public:
     RoadBattle(const AssetProfiles&,const std::filesystem::path&,std::shared_ptr<gpu::PresentationMailbox>,
-               const RoadEncounter&,FieldSave,const GameSettings&,uint32_t seed,StoryScene* outgoing=nullptr);
+               const RoadEncounter&,FieldSave,const GameSettings&,uint32_t seed,StoryScene* outgoing=nullptr,bool preparing=false);
+    void takeEntry(StoryScene&,double elapsed,uint32_t seed,bool playCue=false);
     void advance(double seconds,const GamepadFrame&,uint32_t held,uint32_t pressed,bool enabled,const MenuActions& mouse={});
     bool itemsOpen()const{return !bag_.stacks.empty();}
     MenuScroll::Lane scrolling(uint32_t held)const{
         if(!itemsOpen()||bag_.report)return MenuScroll::Off;
         return MenuScroll::list(held,bag_.focus(),bag_.rows().size(),bag_.start(),bag_.visible);
     }
-    bool menuAvailable()const{return tick_&&!contactHold_&&!entering()&&!ended()&&!done_&&!itemsOpen()&&!orders_.sequence;}
+    bool menuAvailable()const{return tick_&&!contactHold_&&!entering()&&!ended()&&!done_&&!itemsOpen()&&!orders_.sequence&&!itemAction_.id;}
+    bool canUseItem()const;
+    bool discard(const struct BagRemoval&);
     void enableLinkPractice(){links_.available=true;}
     void layout(MenuPointer& pointer)const{status_->layout(pointer,bag_);}
     FieldSave beginMenu();
@@ -94,6 +98,7 @@ private:
     struct Body {
         Fighter info;
         RoadConditions conditions;
+        bool usedLink=false;
         PartyActions::Theft theft;
         RoadOrders::Actor orders;
         // Live (not saved) stat-additive applied by detached ally casts.
@@ -136,11 +141,13 @@ private:
         unsigned returnClip=0;
         const FieldDecisions::Link* combo=nullptr;
         unsigned postWait=0,retreat=0,selection=0;
+        unsigned detourTicks=0;
         // Active-window exclusion is per target, not per swing.
         std::map<size_t,unsigned> contacted;
         bool landed=false;
         unsigned clip=0,swing=0,age=0,stun=0,cooldown=0,down=0;
         bool hit=false,guard=false;
+        RoadCritical critical;
         bool alert=false,decided=false,calling=false;
         unsigned fade=0,fadeDuration=0;
         uint64_t joined=0;
@@ -150,7 +157,19 @@ private:
         RoadGeometry::Flight flight{};
         std::set<size_t> touched;
         unsigned parameter=0;
+        RoadCritical critical;
+        unsigned item=0;
+        Point visualOffset{};
     };
+    struct ItemAction {
+        unsigned id=0,target=0,clip=0;
+        bool turning=false,started=false,released=false;
+        uint64_t motion=0;
+    } itemAction_;
+    bool startItem(unsigned id,unsigned target);
+    bool applyMedicine(unsigned id,unsigned actor,bool delivered=false);
+    bool launchMedicine(unsigned id,unsigned actor);
+    void advanceItem();
     bool advanceShot(Shot&);
     struct Homing {
         unsigned actor,clip,launch,child,arrival;
@@ -168,6 +187,7 @@ private:
         float speed,yaw,pitch;
         int additive;
         uint64_t visual,time;
+        unsigned medicine=0;
     };
     struct AllyLight {
         size_t target;
@@ -191,6 +211,7 @@ private:
         uint64_t ownerMotion;
         uint32_t touched=0;
         unsigned parameter=0;
+        RoadCritical critical;
     };
     FieldSave save_;
     bool escapable_=false,fled_=false;
@@ -226,6 +247,7 @@ private:
     BattleDefeat lossEvent_;
     Point lossEye_{},lossAim_{};
     FieldGear gear_;
+    BagCatalog bagCatalog_;
     FieldGear::Slots loadout_;
     FieldGear::Bonus equipmentDelta_;
     FieldGear::PartyEffects partyEffects_;
@@ -268,7 +290,8 @@ private:
     std::map<unsigned,Fighter> fighters_;
     std::map<std::pair<unsigned,unsigned>,Strike> strikes_;
     const Strike& strike(const Body& b,unsigned clip)const{return strikes_.at({b.info.actionPage(),clip});}
-    void loadStrikes(std::istream&);
+    static std::set<std::string> motionOwners(const RoadEncounter&,const FieldSave&,const RoadCalls&,uint32_t roll);
+    void loadStrikes(std::istream&,const std::set<std::string>&);
     std::map<unsigned,scene::FieldEntry> markers_;
     unsigned reinforcements_=0;
     void reinforce(const RoadCalls::Call& rule);
@@ -282,6 +305,7 @@ private:
     // use stable slots up to allies_, before the first hostile actor.
     size_t partySize_=0,allies_=0,camera_=0;
     std::optional<size_t> enemyVoltyOwner_;
+    std::optional<size_t> lastDefeated_;
     std::vector<uint32_t> drops_;
     unsigned coins_=0,xp_=0;
     bool locked_=false,victory_=false,done_=false;
@@ -294,6 +318,8 @@ private:
     float orbit_=0;
     Point eye_{},aim_{};
     BattleInput input_;
+    BackstepInput backstep_;
+    RoadCritical blastCritical_;
     AttackCommand command_;
     FieldSave snapshot()const;
     void quickStep(uint32_t pressed);
@@ -310,7 +336,7 @@ private:
     void startVolty(size_t caster,size_t target);
     void advanceVolty();
     scene::CombatDamageStats attackStats(const Body&)const;
-    void commandHit(size_t from,size_t to,unsigned kind,float power,unsigned sound);
+    void commandHit(size_t from,size_t to,unsigned kind,float power,unsigned sound,unsigned flags,RoadCritical&);
     bool inflict(std::optional<size_t> from,size_t to,unsigned effect,float power);
     bool selectOpponent(unsigned item);
     void inspect(size_t index);
@@ -324,11 +350,12 @@ private:
     void applyOrder(size_t);
     void recover(size_t,size_t,int);
     bool protectedTarget(size_t from,const Body&,unsigned flags)const;
-    bool contact(size_t,size_t,unsigned,unsigned parameter=0);
+    bool contact(size_t,size_t,unsigned,unsigned parameter=0,RoadCritical* detached=nullptr);
     bool resolveTheft(size_t,size_t,unsigned clip,unsigned parameter);
     std::pair<size_t,size_t> contactRange(size_t owner,unsigned clip)const;
     void melee(size_t,unsigned,unsigned parameter=0);
     void move(Body&,float,float);
+    bool navigate(Body&,float heading,float distance,float amount);
     void displace(Body&,Point);
     void play(Body&,unsigned,bool loop=true);
     void bait(Body&,float separation,float facing);

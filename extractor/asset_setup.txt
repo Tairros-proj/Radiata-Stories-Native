@@ -1,0 +1,50 @@
+Radiata Stories Native - first launch (Windows x64)
+
+1. Keep this entire folder together in a writable location.
+   Use NTFS or exFAT. Allow 8 GB for CHD installation, or 3 GB for ISO.
+2. Double-click Launch Radiata Stories.cmd. Choose your own US SLUS-21262
+   .chd or .iso. The opening starts as soon as its files are verified.
+3. Leave the image in place until setup finishes. Setup continues if you
+   close the game. Skipping ahead or using Continue can show a loading
+   screen. After full verification the game no longer needs the image.
+
+Prefer to install first? Open Extract Native Assets.cmd or drag the image
+onto it. It waits for the full conversion. Do not run two installers at
+once. Both use the same verified checkpoints. No extra fonts are needed.
+
+Standalone CHD v5 images are unpacked locally into temporary storage and checked
+against the same disc hash as an uncompressed ISO. The temporary image is
+removed after conversion. No manual conversion, chdman or emulator is required.
+First play uses up to two background jobs. The standalone installer uses
+up to four available CPUs. Progress counts only
+files that have already passed verification, not jobs still running.
+
+To pause the standalone installer, press Ctrl+C once and let it close. Run it
+again in the same folder and choose the same disc. The extractor checks
+completed files and skips those that match. CHD unpacking and source checks
+run again if more files are needed. Keep the .radiata-... work folder until
+installation finishes. After an interruption you can also launch the game
+again and reselect the image. The game reads only installed assets.
+
+If installation fails, see the newest text file in Extraction Logs. Include
+the first error, failing group and ZIP version when reporting a problem.
+Remove personal folder names before sharing; do not share disc or game files.
+
+The installer rebuilds just the assets this build uses. It verifies the disc,
+converts the files and checks them against package.json before installation.
+Run it again to restore missing files. It never overwrites a changed file.
+Move any reported changed files to a safe backup location before retrying.
+Put artwork replacements in data\Custom, mirroring data\Original.
+Keep optional mod ZIPs in the separate Mods folder. Manage them in Settings.
+
+Updates: the title menu checks the public GitHub release once per launch.
+Choosing Yes opens the download page. Nothing is installed automatically.
+For a new release, extract the ZIP to a separate folder, run its installer
+with your own disc image, and keep the previous installation as a backup.
+Close the game before copying saves, settings.txt, Mods or data\Custom.
+Do not copy the old data\Original over the new installation.
+
+No separate Python, emulator, analysis dumps or prior game installation needed.
+To check an installation without changing it, open a terminal in this folder:
+  ".\Extract Native Assets.exe" --verify   (cmd.exe)
+  & ".\Extract Native Assets.exe" --verify (PowerShell)

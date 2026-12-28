@@ -70,26 +70,43 @@ def _talk(rows, actor, personal, role):
 
 
 def _warnings(disc):
-    from iso_earth_story import _event, _dispatch, CUE_BASE
+    from iso_earth_story import _event, _dispatch, _rows, CUE_BASE
     from iso_mission_script import road_gates
-    events={cue:cue%100 for *_,a,b in road_gates(disc) for cue in (a,b)}
+    events={cue:divmod(cue,100) for *_,a,b in road_gates(disc) for cue in (a,b)}
     _,family,number=_dispatch(disc,21,1)
     require(family==809,'Unknown mission warning')
-    events[CUE_BASE+128*number]=number
-    for cue,number in sorted(events.items()):
+    events[CUE_BASE+128*number]=(family,number)
+    # The report wing's blocked door uses the trainee "locked" event,
+    # but that earlier scene's mixer is no longer mounted here.
+    door={pc:(op,f,w) for pc,op,f,_,w in _rows(disc,144,100)}
+    require(door[0x174]==(6,0,[810]) and door[0x17c]==(4,0x81,[7]),'Changed report door rejection')
+    events[81007]=(810,7)
+    for cue,(family,number) in sorted(events.items()):
         rows,messages=_event(disc,family,number)
-        speaker,=[t['actor']['character'] for t in messages[0] if t['op']=='speaker']
-        actor=1 if speaker==9900 else speaker
-        # The other arm is an absolute ID lookup for aliases >= 1000.
+        speaker,=[t['actor'] for t in messages[0] if t['op']=='speaker']
+        who=speaker['character'] | (speaker['variant']<<16)
         i,=[i for i,(_,op,f,_) in enumerate(rows) if (op,f)==(0x75,0x41)]
         pc,_,mode,args=rows[i]
-        require(actor==args[-1]<1000 and
-                rows[i-4][1:]==(20,0,[0x210,1009,0x1a000000+actor]) and
+        owner=args[-1]
+        actor=owner&65535
+        require((who==owner or {who,owner}=={1,9900}) and
+                rows[i-4][1:]==(20,0,[0x210,1009,0x1a000000+owner]) and
                 rows[i-3][1:]==(20,0,[0xf16,1009,65535]) and
                 rows[i-2][1:]==(2,0,[0x200000b,0x400003f1,1000]) and
                 rows[i+1][1:]==(2,0,[0xd0]) and
                 (pc+28+4*0xd0,0x89,4,[0]) in rows, 'Unknown exit warning selection')
-        yield cue,_call(actor,mode,args)
+        if actor<1000 or owner==9900:
+            yield cue,_call(actor,mode,args)
+            continue
+        # The branch masks the instance bits before looking up a generic
+        # guard's absolute call. Speaker 1064:102 is not roster member 1064.
+        require([r[1:] for r in rows[i+2:i+4]]==[r[1:] for r in rows[i-4:i-2]],
+                'Changed guard warning selector')
+        j,=[j for j in range(i+4,len(rows)-1) if rows[j][1:]==(2,0,[0x82000005,1009,actor])]
+        op,f,w=rows[j+1][1:]
+        require((op,f)==(0x75,0) and len(w)==4 and w[0]==0x3d0000 and w[2:]==[127,64],
+                'Unknown absolute guard voice')
+        yield cue,w[1]
 
 
 def _residents(disc):
@@ -138,7 +155,7 @@ def _residents(disc):
             yield link(0x200000+actor*64+shop[3],selection,shop[3])
     shop=merchant_branch({p:(o,w) for p,o,_,_,w in read(304,2)})
     for cue,page in ROAD_VENDOR_PAGES:
-        if page in (shop[1],shop[3]):
+        if page in (8,shop[1],shop[3]):
             yield link(cue,pages(304,2,shop[0]),page)
 
     job,_,slot,_=elder_assignment(disc,index)

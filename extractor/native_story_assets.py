@@ -147,17 +147,23 @@ def native_story_camera(template):
     return copy.deepcopy(template)
 
 
-def compose_actor(scene, actor, identity, *, in_place=False):
+def compose_actor(scene, actor, identity, *, in_place=False, consume_actor=False):
     """Instance a native graph without merging same-named bones/materials.
 
     The wrapper receives event placement; authored root motion stays below it.
     All references (joints, parents, camera targets, tracks and emitters) are
     rebased once offline. The renderer still uses its existing immutable mesh
     buffers and per-actor clocks. Unresolved source features remain explicit.
+    An importer that has finished all actor-local bindings can transfer its
+    private actor into the staging scene. Its names and parents are rebased;
+    callers retaining or reusing the original actor must use the default.
     """
     # Standalone packers own their staging scene and discard it on errors.
     # Avoid repeatedly copying every vertex of an already assembled world.
-    result=scene if in_place else copy.deepcopy(scene);actor=copy.deepcopy(actor)
+    require(not consume_actor or (in_place and scene is not actor),'Actor transfer needs a separate owned staging scene')
+    result=scene if in_place else copy.deepcopy(scene)
+    if not consume_actor:
+        actor=copy.deepcopy(actor)
     require(identity and not any(n['name']==identity or n['name'].startswith(identity+'/') for n in result['nodes']),
             'Duplicate actor instance')
     names={n['name']:identity+'/'+n['name'] for n in actor['nodes']}
@@ -171,6 +177,7 @@ def compose_actor(scene, actor, identity, *, in_place=False):
         require(-1<=n['parent']<i,'Invalid actor hierarchy')
         n['name']=names[n['name']];n['parent']=base+n['parent'] if n['parent']>=0 else root
         if n.get('mesh'):n['mesh']=meshes[n['mesh']]
+        if 'mesh_source' in n:n['mesh_source']=names[n['mesh_source']]
         if n.get('camera'):
             require(0<=n['camera']['target']<len(actor['nodes']),'Actor camera target outside hierarchy')
             n['camera']['target']+=base

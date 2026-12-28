@@ -18,7 +18,10 @@ void check(bool ok){
 }
 Color tint(std::istream& in){
     Color c;
-    for(float& v:c){check(bool(in>>v)&&v>=0&&v<=128);v/=128;}
+    for(size_t i=0;i<c.size();++i){
+        auto& v=c[i];
+        check(bool(in>>v)&&v>=0&&v<=(i==3?128:255));v/=128;
+    }
     return c;
 }
 struct Slot {
@@ -199,7 +202,9 @@ struct RoadStatus::Impl {
         unsigned count=0;
         check(bool(digits));
         growth.emplace(in);
-        readSlots(in,85);
+        readSlots(in,110);
+        for(unsigned i=1;i<=9;++i)check(slots.contains({250,i}));
+        check(slots.contains({252,0})&&slots.contains({252,55}));
         check(!(in>>key));
         std::ifstream timeline(assets.resolve("Config/roadbattle-results.txt").path);
         readResults(timeline);
@@ -316,6 +321,15 @@ struct RoadStatus::Impl {
             for(unsigned i=0;i<6;++i)if(values[i]>old[i])
                 spark.append(out,part(13+i),card.age-card.reveal);
     }
+    void condition(Canvas& out,const Slot& anchor,unsigned id,unsigned age)const{
+        if(!id||id>9)return;
+        // PAF 252 moves the plate and the inlaid icon together. The last
+        // portion is a rest; do not advance on redraws or while paused.
+        const auto pose=std::prev(slots.upper_bound({252,age%56}));
+        const auto plate=pose->second.at(anchor);
+        draw(out,plate);
+        draw(out,slot(250,id).at(plate));
+    }
     void member(Canvas& out,const RoadResultRow& actor,unsigned index,bool showResults) const {
         auto& portrait=portraits[actor.actor];
         if(!portrait)portrait=textures.find("portrait-"+std::to_string(actor.actor));
@@ -330,6 +344,7 @@ struct RoadStatus::Impl {
             draw(out,part(0));draw(out,part(21));
             draw(out,part(18),portrait,{0,0,1,1});
             draw(out,part(3));draw(out,part(6),ratio);
+            if(hp>0)condition(out,part(24),actor.ailment,actor.ailmentAge);
             return;
         }
         auto anchor=slot(112,4+index);
@@ -344,6 +359,8 @@ struct RoadStatus::Impl {
         label(out,part(2),growth->members.at(actor.actor).name,190);
         draw(out,part(3));number(out,part(4),state.level,2);
         draw(out,part(5));number(out,part(6),state.left,7);
+        if(hp>0&&!results.closing&&results.age>=party.ticks())
+            condition(out,part(13),prior?card.ailment:actor.ailment,results.age-party.ticks());
         levelUp(out,card,anchor);
     }
     void rewards(Canvas& out,std::span<const uint32_t> drops) const {

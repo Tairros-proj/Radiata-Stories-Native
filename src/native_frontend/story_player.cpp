@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <stdexcept>
 #include <algorithm>
+#include <map>
 namespace radiata::frontend {
 void bindActorModels(const AssetProfiles& assets,const std::filesystem::path& models,scene::AnimationController& animation){
     const auto& world=animation.scene();
@@ -14,7 +15,8 @@ void bindActorModels(const AssetProfiles& assets,const std::filesystem::path& mo
         animation.bindModel(world.find(actor),variant,world.find(model));}
     if(in>>magic)throw std::runtime_error("Trailing actor model catalog");
 }
-void bindActorMotions(const AssetProfiles& assets,const std::filesystem::path& name,scene::AnimationController& animation,size_t& total){
+void bindActorMotions(const AssetProfiles& assets,const std::filesystem::path& name,scene::AnimationController& animation,
+                      size_t& total,const std::set<std::string>& owners){
     const auto& world=animation.scene();
     std::string magic,key,actor,file;
     const auto path=assets.resolve(name).path;
@@ -22,20 +24,35 @@ void bindActorMotions(const AssetProfiles& assets,const std::filesystem::path& n
     std::ifstream in(path);size_t count=0;
     if(!(in>>magic>>count)||(magic!="RADIATA_MOTIONS_V1"&&magic!="RADIATA_MOTIONS_V2"&&magic!="RADIATA_MOTIONS_V3")||!count||count>4096)throw std::runtime_error("Invalid native motion catalog");
     const bool explicitRoots=magic!="RADIATA_MOTIONS_V1",explicitModels=magic=="RADIATA_MOTIONS_V3";
+    struct Binding {std::string key,actor,locomotion,model;};
+    // Multiple instance slots remap the same source skeleton to different
+    // actors. Decode that file once, but give every instance its own binding
+    // and account for every copy against the resident budget.
+    std::map<std::string,std::vector<Binding>> groups;
     for(size_t i=0;i<count;++i){
         if(!(in>>std::quoted(key)>>std::quoted(actor)>>std::quoted(file)))throw std::runtime_error("Truncated native motion catalog");
         std::string locomotion;if(explicitRoots&&!(in>>std::quoted(locomotion)))throw std::runtime_error("Truncated locomotion binding");
         std::string model;if(explicitModels&&!(in>>std::quoted(model)))throw std::runtime_error("Truncated motion model binding");
-        const auto source=assets.resolve(file).path;const auto bytes=std::filesystem::file_size(source);
-        if(bytes>32*1024*1024||total+bytes>256*1024*1024)throw std::runtime_error("Resident motion bank exceeds budget");total+=size_t(bytes);
-        scene::Scene motion(source);if(!motion.motionOnly)throw std::runtime_error("Expected skeleton-only native motion asset");
-        try{
-            animation.bindMotion(key,world.find(actor),motion,locomotion.empty()?std::optional<size_t>{}:motion.find(locomotion),model.empty()?std::optional<size_t>{}:world.find(model));
-        }catch(const std::exception& error){
-            throw std::runtime_error("Motion binding "+key+" ("+file+"): "+error.what());
-        }
+        if(!owners.empty()&&!owners.contains(actor))continue;
+        groups[file].push_back({key,actor,locomotion,model});
     }
     if(in>>magic)throw std::runtime_error("Trailing motion catalog data");
+    for(const auto& [filename,bindings]:groups){
+        const auto source=assets.resolve(filename).path;const auto bytes=std::filesystem::file_size(source);
+        if(bytes>32*1024*1024||total+bytes*bindings.size()>256*1024*1024)
+            throw std::runtime_error("Resident motion bank exceeds budget");
+        total+=size_t(bytes)*bindings.size();
+        scene::Scene motion(source);if(!motion.motionOnly)throw std::runtime_error("Expected skeleton-only native motion asset");
+        for(const auto& row:bindings){
+            try{
+                animation.bindMotion(row.key,world.find(row.actor),motion,
+                    row.locomotion.empty()?std::optional<size_t>{}:motion.find(row.locomotion),
+                    row.model.empty()?std::optional<size_t>{}:world.find(row.model));
+            }catch(const std::exception& error){
+                throw std::runtime_error("Motion binding "+row.key+" ("+filename+"): "+error.what());
+            }
+        }
+    }
 }
 StoryPlayer::StoryPlayer(const scene::Scene& world,const scene::ScriptProgram& program,scene::ScriptHost& other,
     const AssetProfiles& assets,const std::filesystem::path& dialogue,const std::filesystem::path& timing,const std::filesystem::path& voices,
@@ -128,8 +145,14 @@ StoryPlayer::StoryPlayer(const scene::Scene& world,const scene::ScriptProgram& p
         if(input>>magic)throw std::runtime_error("Trailing waypoint catalog");
     }
 }
+void StoryPlayer::releaseSpeaker(){
+    if(!speaking_.empty())faces_.endSpeech(speaking_);
+    speaking_.clear();
+    voiced_=false;
+}
 void StoryPlayer::update(uint64_t tick,bool confirmDialogue){
     windows_.update(tick);const auto* previous=dialogue_.page();const auto completed=dialogue_.completedPages();
+    const auto before=dialogue_.visibleText().size();
     if(pendingWindow_&&previous){const auto& w=layouts_.page(previous->id).window;
         const auto found=sides_.find({w.actor.character,w.actor.variant});
         auto side=found==sides_.end()?scene::WindowSide::Left:found->second;
@@ -141,9 +164,25 @@ void StoryPlayer::update(uint64_t tick,bool confirmDialogue){
         pendingWindow_=false;
     }
     try{dialogue_.update(tick,confirmDialogue);script_.update(tick);
-        if(hasSpeechMarkers_)if(const auto speech=audio_->speech())
-            faces_.speech("Actor/"+std::to_string(speech->actor.character)+":"+std::to_string(speech->actor.variant),
-                speechMarkers_.sample(speech->key,speech->frames)!=0);
+        const auto* page=dialogue_.page();
+        const bool changed=page!=previous||dialogue_.completedPages()!=completed;
+        if(changed){
+            releaseSpeaker();
+            if(page&&page->speaker.character&&faces_.count()){
+                const auto& actor=page->speaker;
+                const auto key="Actor/"+std::to_string(actor.character)+":"+std::to_string(actor.variant);
+                if(faces_.contains(key))speaking_=key;
+                voiced_=mode_!=scene::DialogueMode::TextOnly&&std::any_of(page->cues.begin(),page->cues.end(),
+                    [](const auto& cue){return cue.kind==scene::DialogueCue::Kind::Voice;});
+            }
+        }
+        // A pending or quiet voiced line still owns its authored markers.
+        // Text-only mode suppresses the audio request, not the actor's lips.
+        if(!speaking_.empty()){
+            if(!voiced_)faces_.speechText(speaking_,layouts_.page(page->id),changed?0:before,dialogue_.visibleText().size());
+            else if(hasSpeechMarkers_)if(const auto speech=audio_->speech())
+                faces_.speech(speaking_,speechMarkers_.sample(speech->key,speech->frames)!=0);
+        }
         if(faces_.count())faces_.update(tick);}
     catch(...){cancelDialogue();throw;}
     if(dialogue_.page()!=previous||dialogue_.completedPages()!=completed){

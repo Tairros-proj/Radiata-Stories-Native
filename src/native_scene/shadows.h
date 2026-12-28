@@ -1,7 +1,11 @@
 #pragma once
 #include "scene.h"
 namespace radiata::scene {
-struct ShadowDraw {size_t node=0;Matrix projection{};float opacity=0;};
+struct ShadowDraw {
+    size_t node=0;Matrix projection{};float opacity=0;
+    bool outdoorSun=false;
+    void applyFieldAmbient(){if(!outdoorSun)opacity*=.29f;}
+};
 struct ShadowFrame {std::vector<size_t> owners;std::vector<ShadowDraw> draws;};
 // Resident, data-driven planar shadows. Receiver triangles are taken from
 // native scene geometry; skeletal silhouette vertices never leave the GPU.
@@ -17,7 +21,7 @@ public:
 private:
     struct Caster {size_t node,actor;float offset,height,opacity;uint32_t lights;};
     struct Light {size_t node,target;uint32_t type;float nearDistance,farDistance,cosine,opacity;
-        float coneInverse=0;uint32_t falloff=0;bool attenuate=false,bounded=false,legacy=true;};
+        float coneInverse=0;uint32_t falloff=0;bool attenuate=false,bounded=false,legacy=true,outdoorSun=false;};
     struct Triangle {Vec3 a,b,c;};
     struct Receiver {size_t node;std::vector<Triangle> triangles;};
     const Scene& scene_;

@@ -186,7 +186,7 @@ def _actions(bank, src, actor, model, slot, category, *, companion=False):
             index, = sets[0]
             parameter = record['parameters'][index]
         else:
-            require(sets in ([], [[0]]), 'Untranslated strike parameter change')
+            require(all(s==[0] for s in sets), 'Untranslated strike parameter change')
         result.append((clip, *header, parameter['flags_02'], parameter['parameter_u16_08'],
                        parameter['angle_degrees_0a'], parameter['parameter_u16_0c'],
                        parameter['flags_0e'], int(bool(sets))))
@@ -342,13 +342,36 @@ def _flight(src, projectile, origin):
     return [*result, child, *center, extent[0], gates[1][0]]
 
 
-def _flights(src, actions):
+def item_flight(src):
+    # Jack's motion dispatches a resident action (not a technique page).
+    # Gate the native release markers against every supported weapon bank.
+    for slot in range(1,6):
+        motions=src.component(1,3,slot)
+        for clip,frame,task in ((15,1,8),(65,28,9)):
+            script=unpack_asset(member(motions,2*clip+1))
+            calls=[(c['frame_marker'],c['operands']) for c in motion_combat_commands(script)['commands']
+                   if c['opcode']==4 and c['header']>>16&15==2]
+            require(calls==[(frame,[0x10000|task])],'Changed item release')
+    script=member(member(src.component(1,7,20),2),9)
+    rows={p:(op,mode,w) for p,op,mode,_,w in event_commands(script)}
+    projectile=rows[0x38][2][0]
+    origin=rows[0x68][2]
+    require(rows[0x38][:2]==(0x20,0x41) and projectile==4020 and rows[0x68][:2]==(0x30,17)
+            and origin[:2]==[9962,0] and len(origin)==5 and rows[0x10c]==(0x19,0x42,[0x103e8])
+            and [w for op,mode,w in rows.values() if op==0xf0]==[[i] for i in range(856,865)],
+            'Changed powder dispatch or debit')
+    return ' '.join(f'{x:.9g}' for x in (1,65,projectile,*_flight(src,projectile,_floats(origin[2:]))))
+
+
+def _flights(src, actions, volleys=None):
+    from iso_cast_effects import VOLLEYS
     rows = []
     for (actor, model, slot, category), moves in actions.items():
         bank = src.component(actor, 3, slot)
         for clip, *_ in moves:
             commands = motion_combat_commands(unpack_asset(member(bank, 2*clip+1)))['commands']
             launches = set()
+            timed = []
             for i, row in enumerate(commands):
                 if row['opcode'] != 0x20 or row['operands'][1] != 19:
                     continue
@@ -357,7 +380,20 @@ def _flights(src, actions):
                 words = position['operands']
                 require(position['frame_marker']==row['frame_marker'] and words[:2]==[9962,0] and
                         len(words) in (2,5), 'Untranslated shot placement')
-                launches.add((row['operands'][0], _floats(words[2:]) if len(words)==5 else (0,0,0)))
+                child = row['operands'][0]
+                offset = _floats(words[2:]) if len(words)==5 else (0,0,0)
+                if (actor,clip,child) in VOLLEYS:
+                    turn = next(r for r in following if r['opcode']==0x2d)
+                    w = turn['operands']
+                    require(turn['frame_marker']==row['frame_marker'] and len(w)==7 and
+                            w[:4]==[9962,0x131c9,0,0],'Changed volley orientation')
+                    timed.append((row['frame_marker'],*offset,*_floats(w[4:5])))
+                    offset = (0,0,0)
+                launches.add((child, offset))
+            if timed:
+                frames=[p[0] for p in timed]
+                require(volleys is not None and frames==sorted(set(frames)) and 1<len(timed)<=16 and
+                        volleys.setdefault((actor,clip),timed)==timed,'Ambiguous timed shot offsets')
             if launches:
                 (projectile, origin), = launches
                 fields = _flight(src, projectile, origin)
@@ -432,8 +468,21 @@ def tables(src, wanted):
         rows.append(f'{key} {model} {mask} {weapon} {len(moves)}')
         rows.extend(' '.join(map(str, move)) for move in moves)
     from iso_recruit_flights import flight_rows
-    launches = _flights(src,actions)[1:]+flight_rows(src)
+    # The same actor can be a recruited ally and an event enemy. The
+    # runtime keys flights by underlying actor and clip, not instance.
+    flights={}
+    volleys={}
+    for row in _flights(src,actions,volleys)[1:]+flight_rows(src):
+        key=tuple(row.split()[:2])
+        require(flights.setdefault(key,row)==row,'Conflicting actor projectile origins')
+    require(('1','65') not in flights,'Technique shadows item motion')
+    launches=[*flights.values(),item_flight(src)]
     rows.extend([f'RADIATA_FIELD_FLIGHTS_V1 {len(launches)}',*launches])
+    if volleys:
+        rows.append(f'RADIATA_FIELD_VOLLEYS_V1 {len(volleys)}')
+        for (actor,clip),shots in sorted(volleys.items()):
+            rows.append(f'{actor} {clip} {len(shots)}')
+            rows.extend(' '.join(f'{v:.9g}' for v in shot) for shot in shots)
     yield REACH, ('\n'.join(rows)+'\n').encode('ascii')
 
 

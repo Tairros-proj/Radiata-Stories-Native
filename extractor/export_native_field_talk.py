@@ -227,6 +227,10 @@ def compile_dialogue():
         from iso_mission_script import road_gates
         names=roster_names(field._disc.resource(18),alphabet(field._disc.resource(26)))
         trader=rows('a/304/2/4')
+        require([trader[i] for i in (0xf4,0x104,0x114,0x124,0x134,0x144,0x14c)]==[
+            (0x14,[528,1,0x1d000000]),(0x14,[3862,1,1]),(2,[0x8200000c,1,0]),
+            (0x14,[3879,0x1d000000,1]),(0x75,[0x3d0000,5,127]),(0x89,[8]),(2,[203])],
+            'Changed first-contact branch before road shop')
         require([trader[i] for i in (0x18c,0x19c,0x294)]==[(0x89,[p]) for p in (22,23,24)]
                 and script_pages('a/304/2/5')==[9,10,11,12],'Changed road shop branch')
         for cue,page in ROAD_VENDOR_PAGES:
@@ -239,8 +243,13 @@ def compile_dialogue():
         for area,contact,_,_,first,second in road_gates(field._disc):
             for cue in {first,second}:
                 path=f'e/{cue//100}/{cue%100}/1'
-                speaker,=(t['actor']['character'] for t in dict(pages(source(path)))[0] if t['op']=='speaker')
-                notices[cue]=packet(path,[0],names[1 if speaker==9900 else speaker])
+                tokens=dict(pages(source(path)))[0]
+                speaker,=(t['actor']['character'] for t in tokens if t['op']=='speaker')
+                window,=(t for t in tokens if t['op']=='name_window')
+                # Generic guards carry their name in the event dictionary,
+                # not the playable roster. Keep the original portrait owner.
+                name=window['name_id'] if window['style']==2 else names[1 if speaker==9900 else speaker]
+                notices[cue]=packet(path,[0],name)
                 gates.append([area,contact,cue])
 
     # Map contacts are not script IDs. Blocked contacts issue a local event
@@ -254,4 +263,20 @@ def compile_dialogue():
         gates.append([area,contact,cue])
     return residents,gates,notices
 
-ROAD_VENDOR_PAGES=((30402,22),(30424,24),(30409,9),(30410,10),(30411,11))
+ROAD_VENDOR_PAGES=((30408,8),(30402,22),(30424,24),(30409,9),(30410,10),(30411,11))
+
+def main():
+    residents,gates,notices=compile_dialogue()
+    out=TASK/'dialogue'
+    (out/'Config').mkdir(parents=True,exist_ok=True)
+    catalog=[f'RADIATA_FIELD_TALK_V1 {len(residents)} {len(gates)}']
+    for row in residents+gates:catalog.append(' '.join(map(str,row)))
+    lines=[f'RADIATA_NOTICES_V1 {len(notices)}']
+    for key,body in sorted(notices.items()):
+        lines.append(f'{key} 1 {len(body)} '+' '.join(json.dumps(t,ensure_ascii=False) for t in body))
+    files={'Config/field-talk.txt':catalog,'Config/field-lines.txt':lines}
+    for path,values in files.items():(out/path).write_text('\n'.join(values)+'\n',encoding='utf8')
+    (out/'manifest.json').write_text(json.dumps(dict(files=list(files)),indent=2)+'\n')
+    print(len(residents),'residents,',len(gates),'gates,',len(notices),'new notices')
+
+if __name__=='__main__':main()

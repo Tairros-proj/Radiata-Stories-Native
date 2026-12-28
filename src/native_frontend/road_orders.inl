@@ -152,9 +152,10 @@ void RoadBattle::bait(Body& b,float separation,float facing){
 void RoadBattle::song(const RoadOrders::Command& c){
     const auto& row=c.params.front();
     if(c.id==29){
+        RoadCritical songCritical;
         for(size_t i=allies_;i<bodies_.size();++i)
             if(!protectedTarget(0,bodies_[i],(row[0]>>16)&255))
-                commandHit(0,i,1,std::bit_cast<float>(row[4]),row[6]&65535);
+                commandHit(0,i,1,std::bit_cast<float>(row[4]),row[6]&65535,(row[0]>>16)&255,songCritical);
         return;
     }
     if(c.id==30){
@@ -198,17 +199,24 @@ scene::CombatDamageStats RoadBattle::attackStats(const Body& b)const{
     const auto s=scene::calculateCombatStats(roster,{},b.orders.lastResort.at(tick_)?scene::CombatDefenseZeroEffect:0);
     return {s.attack,s.defense,s.flatDamageA8,s.level,s.baseD,s.baseL};
 }
-void RoadBattle::commandHit(size_t from,size_t to,unsigned kind,float power,unsigned sound){
+void RoadBattle::commandHit(size_t from,size_t to,unsigned kind,float power,unsigned sound,unsigned flags,RoadCritical& critical){
     auto& a=bodies_[from];auto& b=bodies_[to];
     if(!b.live.hp||b.fade)return;
+    // Same pre-damage displacement roll as an ordinary strike. Suppressing
+    // the reaction (bit 3) takes precedence over the forced fall (bit 0).
+    const bool resisted=damageRandom_.modulo(100)<b.info.passives.displacementResistance;
     scene::CombatDamageContext ctx{};ctx.special=true;ctx.hasRootAttacker=true;
     ctx.criticalBonus=a.conditions.bonus(0x6f);
     const auto raw=scene::combatParameterDamage(attackStats(a),attackStats(b),
         {kind,power,0,0,a.conditions.bonus(0x6e)},ctx,damageRandom_);
-    const int damage=scene::combatPostParameterDamage(raw.damage,{raw.criticalCandidate});
+    const int damage=scene::combatPostParameterDamage(raw.damage,{critical.accept(raw.criticalCandidate)});
+    // A scripted Volty still clears a fall-curable ailment, but it never
+    // rolls for an age-based cure. Earthquake uses the ordinary rule.
+    if(kind&&!raw.missed)b.conditions.recoverOnContact(!resisted&&(flags&9u)==1u,bool(orders_.sequence),damageRandom_);
     b.live.hp=scene::combatApplyHpDamage(b.live.hp,b.live.stats.maxHp,damage,
         {false,false,b.conditions.bonus(0x49)},damageRandom_).hp;
     if(!b.live.hp){
+        if(to>=allies_)lastDefeated_=to;
         if(!from&&to>=allies_)++weaponFinishes_;
         winner_=from;dialogue_->knockout(speakers_[from]);
         if(b.swing||b.calling)attacks_.cancel(*sound_,unsigned(to));
@@ -221,6 +229,7 @@ void RoadBattle::commandHit(size_t from,size_t to,unsigned kind,float power,unsi
     if(sound!=65535&&sound_->hasEffect(0,sound))sound_->effect(0,sound,110,64,0);
 }
 void RoadBattle::startVolty(size_t caster,size_t victim){
+    blastCritical_={};
     auto& q=orders_.sequence;
     const auto& spec=orders_.blasts.at(bodies_[caster].info.actor);
     q.caster=caster;q.target=victim;q.pose=std::make_unique<scene::AnimationController>(anim_);
@@ -265,7 +274,7 @@ void RoadBattle::advanceVolty(){
         const auto& h=spec.hits[q.hit++];
         if(!b.live.hp)continue;
         // Scripted action 12 (39b694) bypasses the normal contact gate.
-        commandHit(q.caster,q.target,h.kind,h.power,h.sound);
+        commandHit(q.caster,q.target,h.kind,h.power,h.sound,h.flags,blastCritical_);
         const auto key=std::format("combat/{}/3/{}/{}",b.info.key(),b.info.slot,b.live.hp?24:16);
         if(q.pose->motionDuration(key))q.pose->requestMotion(now,key,{});
     }

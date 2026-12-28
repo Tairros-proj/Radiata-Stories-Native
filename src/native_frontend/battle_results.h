@@ -11,6 +11,7 @@ struct RoadResultRow {
     // Signed accessory differences and permanent food gains. The result
     // base rows already include the original accessories, but no weapons.
     std::array<int,4> adjustment{};
+    unsigned ailment=0,ailmentAge=0;
 
     // 382398..3824c8 filters participants before awarding the full amount.
     // 3b8720 retains the controlled actor (not the party leader) or a
@@ -32,6 +33,7 @@ struct BattleResults {
         unsigned age=0,reveal=0,leave=0;
         std::array<int,4> adjustment{};
         unsigned startingGain=0;
+        unsigned ailment=0;
         std::array<unsigned,6> values(const PartyGrowth::Gains& base,const PartyGrowth::State& state)const{
             const auto value=[&](unsigned i){
                 return unsigned(std::clamp(int(base.stats[i]+state.stats[i])+adjustment[i],0,999));
@@ -59,6 +61,7 @@ struct BattleResults {
             card.actor=row.actor;
             card.hp=row.hp;
             card.maxHp=row.maxHp;
+            card.ailment=row.ailment;
             card.initialXp=row.xp;
             card.finalXp=row.afterAward(experience,i==0);
             card.current=growth.at(card.actor,card.initialXp);

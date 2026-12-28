@@ -5,7 +5,7 @@ import shlex
 import struct
 
 from export_native_field_district import BASE_MAPS, ADDED, resident_rows, room_name, verify_routes
-from export_native_field_doors import door_catalog, door_events, f32, mesh_data
+from export_native_field_doors import door_catalog, door_events, f32, facing, mesh_data, sequence
 from export_native_field_mesh import export as field_mesh
 from export_native_field_visibility import compile_visibility, display_boxes
 import field_event_reader as field
@@ -23,6 +23,7 @@ EVENTS = 'Config/field-events.txt'
 FIELDS = 'Config/trainee-fields.txt'
 FACING = 'Config/field-facing.txt'
 MEETING_FACING = 'Config/meeting-facing.txt'
+SUMMONS_FACING = 'Config/summons-facing.txt'
 SUPPORTS = 'Config/field-supports.txt'
 AMBIENT = 'Config/trainee-ambient.txt'
 MUSIC = 'Config/trainee-field-music.txt'
@@ -34,7 +35,7 @@ EARTH_LIFTS = 'Config/escort-lifts.txt'
 
 
 def recipes():
-    return (TALK, KNOCKS, DOORS, EVENTS, FIELDS, FACING, MEETING_FACING, SUPPORTS, AMBIENT, MUSIC,
+    return (TALK, KNOCKS, DOORS, EVENTS, FIELDS, FACING, MEETING_FACING, SUMMONS_FACING, SUPPORTS, AMBIENT, MUSIC,
             ROAD_FLAGS, ROAD_KICKS, ROAD_KNOCKS, EARTH_DOORS, EARTH_LIFTS)
 
 
@@ -45,6 +46,94 @@ def earth_doors(disc):
         labels = map_nodes(unpack_asset(member(raw, 3)), area, [])
         points, faces = mesh_data(field_mesh(raw,area).decode('ascii').splitlines())
         yield from door_events(area, labels, raw, points, faces)
+    for _, _, _, doors, _ in report_rooms(disc):
+        yield from doors
+
+
+def _report_rows(raw):
+    table = unpack_asset(member(raw,1))
+    count, start = struct.unpack_from('<II',table,8)
+    require(table[:4]==b'RBAD' and start+40*count<=len(table),'Invalid hall route table')
+    for i in range(count):
+        flag,value,*other,mode,destination,trigger,slot=struct.unpack_from('<9IHBB',table,start+40*i)
+        if not trigger:
+            continue
+        require(not any(other) and mode in (0,1,0x81), 'Changed hall route condition')
+        yield trigger,slot,destination&1023,flag,value,mode
+
+
+def report_gates(disc):
+    """Retain the ordered RBAD overlays for the active report milestone.
+
+    The passage through the east tower is open on these flags. The second-
+    floor shortcut isn't. A later branch of the same EVD must not supply
+    the warning for Jack's first return.
+    """
+    from iso_mission_script import _warning_branch
+    from iso_scenes import REPORT_FIELDS
+    for area in REPORT_FIELDS:
+        raw=disc.resource(area+206)
+        earlier={}
+        tasks=unpack_asset(member(raw,2))
+        for trigger,slot,dest,flag,value,mode in _report_rows(raw):
+            prior=earlier.setdefault(trigger,[])
+            if flag in (4706,4707):
+                require(not dest and slot and mode==0x81 and value==0 and
+                        all(key in (4708,1665) and not test for key,test in prior),
+                        'Changed report gate priority')
+                cue,guards=_warning_branch(list(field.commands(member(tasks,slot))),248)
+                yield (area,trigger,flag,0,cue,cue), [*prior,*guards]
+            # A later override can only match when every earlier one failed.
+            if mode:
+                prior.append((flag,value if mode==0x81 else 1-value))
+
+
+def report_rooms(disc):
+    """Resolve both normal hinges and prompt-only contacts on castle floors.
+
+    The first applicable RBAD task can supply just the facing test and a
+    response. It is not a hinge. Conversely a cinematic trigger can have
+    an RBAD destination without ever requesting the door motion.
+    """
+    from iso_scenes import REPORT_FIELDS
+    for area in REPORT_FIELDS:
+        raw=disc.resource(area+206)
+        points,faces=mesh_data(field_mesh(raw,area).decode('ascii').splitlines())
+        labels=map_nodes(unpack_asset(member(raw,3)),area,[])
+        tasks=unpack_asset(member(raw,2))
+        doors,contacts=[],[]
+        selected=set()
+        tests={}
+        for trigger,slot,dest,flag,_,mode in _report_rows(raw):
+            if not slot or trigger not in faces or trigger in selected:
+                # Some local tasks have no reachable RLF contact or hinge.
+                continue
+            rows=[(op,f,w) for _,op,f,_,w in field.commands(member(tasks,slot))]
+            if not dest:
+                calls=[(op,f,w) for op,f,w in rows if op in (4,6)]
+                if not mode and calls==[(6,0,[810]),(4,0x81,[7])]:
+                    contacts.append((trigger,81000+calls[-1][2][0],*facing(rows,trigger,points)))
+                    selected.add(trigger)
+                elif flag in (4706,4707) and any((op,f)==(5,0x89) for op,f,_ in rows):
+                    # The barrier is a Confirm interaction here. Stairs and
+                    # open passages lacking 05:89 stay walk-on contacts.
+                    tests[trigger]=facing(rows,trigger,points)
+                continue
+            if mode or not any((o,f)==(0x23,2) and w[0]==7 for o,f,w in rows):
+                continue
+            require(any((o,f)==(0x20,1) and w==[9900,8,0x10803]
+                        for _,o,f,_,w in field.commands(member(tasks,0))), 'Missing hall door bank')
+            door=sequence(member(tasks,slot),area,trigger,points,labels)
+            orientation=facing(rows,trigger,points)
+            if trigger in tests:
+                from math import remainder, tau
+                yaw,limit=tests.pop(trigger)
+                require(abs(remainder(yaw-orientation[0],tau))<.001 and limit==orientation[1],
+                        'Report restriction changes door facing')
+            doors.append(dict(map=area,slot=slot,facing=orientation,**door))
+            selected.add(trigger)
+        contacts.extend((trigger,0,*angles) for trigger,angles in tests.items())
+        yield area,points,tasks,doors,contacts
 
 
 def automatic_gate(area, task, bank, raw):
@@ -119,6 +208,74 @@ def automatic_gates(disc):
         for task in sorted(contacts & members(bank).keys()):
             if any(op==0x48 for _,op,_,_,_ in field.commands(member(bank,task))):
                 yield automatic_gate(area,task,bank,raw)
+
+
+def entry_gate(area, raw):
+    """Map task 0 holds an authored marker before the first draw.
+
+    A task-256 *definition* is not a clock subscription. The outer gates
+    have two strokes in that slot but their entry programs never start it.
+    Lift poses also use 0x45; they belong to their own selector, not here.
+    """
+    bank = unpack_asset(member(raw,2))
+    if 256 not in members(bank):
+        return None
+    initial = [(op,f,w) for _,op,f,_,w in field.commands(member(bank,0))]
+    holds = [(i,w) for i,(op,f,w) in enumerate(initial)
+             if (op,f)==(0x45,11) and len(w)==7 and w[0]==30 and w[5]==w[6]]
+    if not holds:
+        return None
+    mover = [(op,f,w) for _,op,f,_,w in field.commands(member(bank,256))]
+    first, second = [w for op,f,w in mover if (op,f)==(0x45,11)]
+    label = first[:5]
+    require(len(first)==len(second)==7 and first[6]==second[5] and second[:5]==label
+            and all(w[:5]==label for i,w in holds), 'Inconsistent entry gate strokes')
+    marks = tuple(map(f32, (first[5],first[6],second[6])))
+    require(0<marks[0]<marks[1]<marks[2]<=65535 and all(m.is_integer() for m in marks)
+            and holds[0][1]==[*label,first[6],first[6]], 'Unexpected entry gate hold')
+    name = struct.pack('<4I', *label[1:]).split(b'\0')[0].decode('ascii')
+    bindings = map_nodes(unpack_asset(member(raw,3)),area,[])
+    node = bindings[name]
+    gate = dict(map=area,node=node,markers=tuple(map(int,marks)),opens=0,shuts=86400,
+                sound=(0,0),volume=0,source='')
+    if (4,3,[256]) not in initial:
+        require(len(holds)==1, 'Unresolved inactive gate condition')
+        return gate
+    # The castle task has *two* independent checks (before opening or
+    # at/after closing). Compare both targets to the alternate pose.
+    i,w = holds[0]
+    (lower,upper) = initial[i-3:i-1]
+    flag, = initial[i+2][2]
+    require(len(holds)==2 and holds[1]==(i+3,[*label,second[6],second[6]])
+            and initial[i-1]==(0x10,0,[flag|65536]) and initial[i+1:i+3]==[(2,0,[10]),(0x10,0,[flag])]
+            and lower[:2]==upper[:2]==(2,0) and lower[2][:2]==[0x84000010,0x40000007]
+            and upper[2][:2]==[0x0400000c,0x40000007], 'Unexpected entry gate clock')
+    times = [w[0] for op,f,w in mover if (op,f)==(0xf0,9)]
+    require(len(times)==2 and 0<=times[0]<times[1]<86400 and
+            [t*60 for t in times]==[lower[2][2],upper[2][2]], 'Mismatched gate clock units')
+    (owner,cue,gain,*source), = [w for op,f,w in mover if (op,f)==(0x75,0x82)]
+    require(owner&0xffffff==0x880000 and (3,1,[0x8001000a,*label[1:]]) in mover
+            and (0x76,0x41,[owner>>8 & 0xff0000]) in mover, 'Unpaired timed gate sound')
+    anchor=struct.pack('<4I',*source).split(b'\0')[0].decode('ascii')
+    return dict(gate,opens=times[0],shuts=times[1],sound=(area,cue),volume=gain,source=bindings[anchor])
+
+
+def entry_gates(disc):
+    from iso_scenes import WALKABLE_MAPS
+    for area in sorted(WALKABLE_MAPS):
+        gate=entry_gate(area,disc.resource(area+206))
+        if gate:
+            yield gate
+
+
+def entry_holds(disc, sources):
+    """Scene transfers also run static entry clips before explicit takeovers."""
+    result = {}
+    for area in {r['operands'][0] for rows in sources.values() for r in rows if r['opcode']==0x40}:
+        gate=entry_gate(area,disc.resource(area+206))
+        if gate and not gate['sound'][1]:
+            result[area]=(gate['node'],gate['markers'][1])
+    return result
 
 
 def lines(rows):
@@ -417,7 +574,8 @@ def district(disc, wanted):
         if not wanted:
             return result
     if EARTH_DOORS in wanted:
-        result[EARTH_DOORS] = door_catalog(list(earth_doors(disc)),list(automatic_gates(disc)))
+        result[EARTH_DOORS] = door_catalog(list(earth_doors(disc)),list(automatic_gates(disc)),
+                                           list(entry_gates(disc)))
         wanted = wanted - {EARTH_DOORS}
         if not wanted:
             return result
@@ -431,24 +589,29 @@ def district(disc, wanted):
         if not wanted:
             return result
     if ROAD_FLAGS in wanted:
-        result[ROAD_FLAGS] = route_flags(disc, (500, 8, 1, 10, 3, 49, 20, 29))
+        result[ROAD_FLAGS] = route_flags(disc, (500, 8, 1, 10, 3, 49, 20, 29, 13, 173, 60, 314))
         wanted = wanted - {ROAD_FLAGS}
         if not wanted:
             return result
-    if MEETING_FACING in wanted:
+    for path,group in ((MEETING_FACING,'Meeting'),(SUMMONS_FACING,'Summons')):
+        if path not in wanted:
+            continue
         from iso_scenes import GROUPS
         nodes = []
-        for area in GROUPS['Meeting'][0]:
+        for area in GROUPS[group][0]:
             map_nodes(unpack_asset(member(disc.resource(area+206), 3)), area, nodes)
-        result[MEETING_FACING] = compile_visibility(dict(nodes=nodes))
+        result[path] = compile_visibility(dict(nodes=nodes))
     routes = first_control_routes(disc) if wanted.intersection((TALK, DOORS, KNOCKS, EVENTS)) else None
     if EVENTS in wanted:
         from native_field_access import access_gates
         entries = {}
         access_gates(routes, story=entries)
         require(entries, 'No reachable field event')
-        rows = [f'{area} {trigger} {group} {event}' for (area, trigger), (group, event) in sorted(entries.items())]
-        result[EVENTS] = lines([f'RADIATA_FIELD_EVENTS_V1 {len(rows)}', *rows])
+        # access_gates validates the test and the consume instruction
+        # preceding 500/7. Keep the one-shot on later district visits.
+        require(set(entries.values())=={(500,7)}, 'Uncharacterised district door condition')
+        rows = [f'{area} {trigger} {group} {event} 107' for (area, trigger), (group, event) in sorted(entries.items())]
+        result[EVENTS] = lines([f'RADIATA_FIELD_EVENTS_V2 {len(rows)}', *rows])
     if TALK in wanted:
         from export_native_field_pages import repeat_catalog
         result[TALK] = repeat_catalog(routes)
@@ -507,3 +670,5 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('xb') as target:
             target.write(result[name])
+
+

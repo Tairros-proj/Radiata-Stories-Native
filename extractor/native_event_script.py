@@ -37,6 +37,27 @@ def bind_event_lifetimes(program):
     if 'host_services' in result:result['host_services']=sorted(set(result['host_services'])|{'scene_event_begin'})
     compile_program(result);return result
 
+def facial_control(op, flags, w):
+    """Same actor-local controls for a continuous event and a field shot."""
+    if op == 0x34:
+        require(flags==1 and len(w)==3 and w[1]>>24==0 and w[2]>>24==0,'Unsupported facial policy')
+        require(w[2]&65535 in (0,65535),'Unconnected mouth timing override')
+        return 'face', [w[1]&255,(w[1]>>8)&255,(w[1]>>16)&255,(w[2]>>16)&255]
+    require(op==0x33 and flags==5 and len(w) in (2,3) and w[1]&255==0,'Unsupported eye control')
+    mode=(w[1]>>8)&255
+    if mode in (4,5):
+        require(len(w)==2 and w[1]>>16==0,'Invalid eye tracking')
+        return ('eye_track' if mode==4 else 'eye_resume'), []
+    require(mode==3 and len(w)==3,'Unconnected autonomous eye mode')
+    # The rate is a percentage of full travel per tick, not a position.
+    # 501/6 at 3c24 returns Ganz's eyes at 603%/tick.
+    rate=struct.unpack('<f',struct.pack('<I',w[2]))[0]
+    require(0<=rate<=65535 and int(rate)==rate,'Unconnected fractional eye service rate')
+    x,y=struct.unpack('<bb',struct.pack('<H',w[1]>>16))
+    require(abs(x)<=100 and abs(y)<=100,'Eye target outside travel')
+    return 'eye_target',[x,y,int(rate)]
+
+
 class EventCompiler:
     def __init__(self,models,motions,nodes,dialogue,aliases=None,equipment_bindings=None,*,postbattle=False):
         self.postbattle=postbattle
@@ -53,6 +74,7 @@ class EventCompiler:
                     len(categories)==len(set(categories)),'Invalid equipment category bindings')
             self.equipment_bindings[actor]=frozenset(categories)
         self.paths={};self.ready_maps=set()
+        self.entry_holds={}
     def identity(self,value):
         require(value in self.actors,'Unresolved actor instance/alias');return self.aliases.get(value,value)
     def actor(self,value):return self.actors[self.identity(value)]
@@ -196,22 +218,10 @@ class EventCompiler:
             return simple('attach',self.actor(w[0])+'#'+self.skeleton(w[1])[name],[int(bool(flags&0x20))])
         if op==0x30:
             parsed=literal_actor_position(c);return simple('position',self.actor(w[0]),numbers=parsed['position'])
-        if op==0x34:
-            require(flags==1 and len(w)==3 and w[1]>>24==0 and w[2]>>24==0,'Unsupported facial policy')
-            require(w[2]&65535 in (0,65535),'Unconnected mouth timing override')
-            actor=self.identity(w[0]);return simple('service','face',[actor,0,w[1]&255,(w[1]>>8)&255,(w[1]>>16)&255,(w[2]>>16)&255])
-        if op==0x33:
-            require(flags==5 and len(w) in (2,3) and w[1]&255==0,'Unsupported eye control')
-            actor=self.identity(w[0]);mode=(w[1]>>8)&255
-            if mode==4:
-                require(len(w)==2 and w[1]>>16==0,'Invalid eye tracking');return simple('service','eye_track',[actor&65535,actor>>16])
-            if mode==5:
-                require(len(w)==2 and w[1]>>16==0,'Invalid eye resume');return simple('service','eye_resume',[actor,0])
-            require(mode==3 and len(w)==3,'Unconnected autonomous eye mode')
-            rate=struct.unpack('<f',struct.pack('<I',w[2]))[0]
-            require(0<=rate<=100 and int(rate)==rate,'Unconnected fractional eye service rate')
-            x=(w[1]>>16)&255;y=w[1]>>24;x-=256 if x>=128 else 0;y-=256 if y>=128 else 0
-            return simple('service','eye_target',[actor,0,x,y,int(rate)])
+        if op in (0x33,0x34):
+            service,args=facial_control(op,flags,w)
+            actor=self.identity(w[0])
+            return simple('service',service,[actor&65535,actor>>16,*args])
         if op==0x50:
             require(flags==0 and w==[0x10001],'Unconnected camera selection');return simple('camera','StoryCamera')
         if op==0x51:return [camera_reset_command(c,'StoryCamera')]
@@ -261,6 +271,11 @@ class EventCompiler:
             previous=self.background;self.background=self.prepared_map
             result=[]
             if previous!=self.background:result.append(ins('enable',f'Map/{previous}',[0,0],batch=True))
+            # Run task-0's static map pose on every activation, including
+            # re-entry after a cut. A following scripted Play owns its node.
+            if self.background in self.entry_holds:
+                node,marker=self.entry_holds[self.background]
+                result.append(ins('play',node,[1,0,1,1,1],[marker,marker,1],batch=True))
             return result+[ins('enable',f'Map/{self.background}',[1,0],batch=batch)]
         if op==0x47:
             require(flags in (0x40,0x41,0x42,0x43) and len(w)==4,'Unsupported background visibility')

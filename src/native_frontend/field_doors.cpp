@@ -17,7 +17,7 @@ void FieldDoors::load(const std::filesystem::path& path,const scene::AnimationCo
     std::string magic,name;
     uint32_t count;
     check(bool(in>>magic>>count>>std::quoted(name))&&
-          (magic=="RADIATA_FIELD_DOORS_V2"||magic=="RADIATA_FIELD_DOORS_V3")&&
+          (magic=="RADIATA_FIELD_DOORS_V2"||magic=="RADIATA_FIELD_DOORS_V3"||magic=="RADIATA_FIELD_DOORS_V4")&&
           count<=4096&&doors_.empty(),"Invalid field door catalog");
     actor_=animation.scene().find(name);
     for(uint32_t i=0;i<count;++i){
@@ -34,7 +34,7 @@ void FieldDoors::load(const std::filesystem::path& path,const scene::AnimationCo
         d.node=animation.scene().find(name);
         check(doors_.emplace(std::make_pair(map,trigger),std::move(d)).second,"Duplicate field door");
     }
-    if(magic=="RADIATA_FIELD_DOORS_V3"){
+    if(magic!="RADIATA_FIELD_DOORS_V2"){
         check(bool(in>>count)&&count<=1024,"Invalid automatic gate count");
         std::set<std::pair<uint32_t,uint32_t>> groups,contacts;
         std::set<size_t> movers;
@@ -61,6 +61,33 @@ void FieldDoors::load(const std::filesystem::path& path,const scene::AnimationCo
             for(auto& face:g.faces)for(auto& p:face)for(auto& v:p)
                 check(bool(in>>v)&&std::isfinite(v)&&std::abs(v)<1e7,"Invalid automatic gate overlap");
             gates_[map].push_back(std::move(g));
+        }
+        if(magic=="RADIATA_FIELD_DOORS_V4"){
+            check(bool(in>>count)&&count<=1024,"Invalid entry gate count");
+            for(uint32_t i=0;i<count;++i){
+                EntryGate g;
+                uint32_t map;
+                std::array<uint32_t,3> markers;
+                std::string source;
+                check(bool(in>>map>>std::quoted(name)>>markers[0]>>markers[1]>>markers[2]
+                              >>g.opens>>g.shuts>>g.sound.bank>>g.sound.cue>>g.sound.volume>>std::quoted(source))
+                      &&map&&map<=65535&&name.starts_with("Map/"+std::to_string(map)+"/")
+                      &&g.opens<g.shuts&&g.shuts<=86400,"Invalid entry gate");
+                if(g.sound.cue){
+                    check(g.sound.bank==map&&g.sound.volume&&g.sound.volume<=127&&
+                          source.starts_with("Map/"+std::to_string(map)+"/"),"Invalid gate source");
+                    g.source=animation.scene().find(source);
+                }else check(!g.opens&&g.shuts==86400&&!g.sound.bank&&!g.sound.volume&&source.empty(),
+                            "Missing gate clock source");
+                g.node=animation.scene().find(name);
+                const auto control=animation.scene().control(g.node);
+                check(control&&movers.insert(g.node).second,"Missing or duplicate entry gate mover");
+                for(size_t k=0;k<markers.size();++k){
+                    g.frame[k]=scene::markerTime(*control,float(markers[k])).value_or(-1);
+                    check(g.frame[k]>=0&&(!k||g.frame[k]>g.frame[k-1]),"Invalid entry gate markers");
+                }
+                check(entry_.emplace(map,g).second,"Duplicate entry clock");
+            }
         }
     }
     check(!(in>>magic),"Trailing field door data");
@@ -105,7 +132,26 @@ bool FieldDoors::blocked(uint32_t map,scene::Vec3 from,scene::Vec3 to)const{
 }
 void FieldDoors::automatic(scene::AnimationController& animation,uint64_t tick,const scene::FieldMesh& mesh,
                            scene::Vec3 position,const FieldProgress& progress,bool entering){
-    if(entering)sound_={};
+    if(entering){sound_={};moving_.reset();}
+    if(auto it=entry_.find(mesh.map());it!=entry_.end()){
+        auto& gate=it->second;
+        const auto& c=progress.clock;
+        const auto now=uint32_t((c[1]*60+c[2])*60+c[3]);
+        const bool open=gate.opens<=now&&now<gate.shuts;
+        if(moving_&&animation.complete(gate.node,tick))moving_.reset();
+        if(entering||(!moving_&&open!=gate.open)){
+            // Policy 0x1e resolves the markers on the parent and applies
+            // that range to both leaves. Enter silently at the endpoint;
+            // only a live clock crossing plays a stroke and its loop.
+            scene::ClipRequest clip;
+            clip.descendants=clip.sharedRange=true;
+            clip.last=gate.frame[open?1:2];
+            clip.first=entering?clip.last:gate.frame[open?0:1];
+            animation.play(tick,gate.node,clip);
+            gate.open=open;
+            if(!entering&&gate.sound.cue)moving_=MovingSound{gate.sound,gate.source};
+        }
+    }
     const auto found=gates_.find(mesh.map());
     if(found==gates_.end())return;
     for(auto& gate:found->second){
@@ -208,10 +254,36 @@ void FieldDoors::loadKnocks(const AssetProfiles& assets,const scene::AnimationCo
         d.contact-=d.blend;
         check(replies_.emplace(std::pair{map,trigger},std::move(r)).second,"Duplicate door invitation");
     }
+    if(!(in>>magic))return;
+    uint32_t prompts;
+    check(magic=="RADIATA_HALL_CONTACTS_V1"&&bool(in>>count>>prompts)&&count<=doors_.size()&&prompts<=4096,
+          "Unknown hall interaction table");
+    for(uint32_t i=0;i<count;++i){
+        uint32_t map,trigger;
+        float yaw;
+        check(bool(in>>map>>trigger>>yaw)&&doors_.contains({map,trigger})&&std::abs(yaw)<=6.284f,
+              "Unknown hall door gesture");
+        auto& door=doors_.at({map,trigger});
+        check(!door.knocks&&!door.exterior,"Duplicate hall door gesture");
+        door.knocks=true;door.responseYaw=yaw;
+    }
+    for(uint32_t i=0;i<prompts;++i){
+        uint32_t map,trigger;
+        Door prompt;
+        check(bool(in>>map>>trigger>>prompt.notice>>prompt.facingYaw>>prompt.halfAngle)&&map&&trigger&&
+              std::abs(prompt.facingYaw)<=3.141593f&&prompt.halfAngle>0&&prompt.halfAngle<=3.141593f,
+              "Invalid hall contact");
+        prompt.promptOnly=true;
+        check(doors_.emplace(std::pair{map,trigger},std::move(prompt)).second,"Duplicate hall contact");
+    }
     check(!(in>>magic),"Trailing door gesture data");
 }
 bool FieldDoors::manual(uint32_t map,uint32_t trigger)const{
     return doors_.contains({map,trigger});
+}
+uint32_t FieldDoors::lockedNotice(uint32_t map,uint32_t trigger)const{
+    auto it=doors_.find({map,trigger});
+    return it==doors_.end()?0:it->second.notice;
 }
 uint32_t FieldDoors::probe(const scene::FieldMesh& mesh,const scene::FieldEntry& pose)const{
     // 38736c..3874a8: 100+n preloads a destination but never runs its
@@ -224,14 +296,19 @@ uint32_t FieldDoors::probe(const scene::FieldMesh& mesh,const scene::FieldEntry&
     return std::abs(delta)<=d.halfAngle?contact:0;
 }
 bool FieldDoors::start(uint64_t tick,const scene::FieldMesh& mesh,uint32_t trigger,const scene::FieldEntry& pose,
-                       float walkSpeed,const FieldProgress& state,uint32_t response){
+                       float walkSpeed,const FieldProgress& state,uint32_t response,bool allowEntry){
     const auto i=doors_.find({mesh.map(),trigger});
     if(active_||i==doors_.end()||probe(mesh,pose)!=trigger)return false;
+    // A response-only contact has no hinge. A real hinge leading to a
+    // nonresident map may finish a knock, but never begin the entry clip:
+    // there is no matching transfer for the field owner to commit.
+    if(i->second.promptOnly||(!allowEntry&&!i->second.knocks))return false;
     if(response&&!i->second.knocksBeforeResponse)return false;
     check(walkSpeed>0,"Invalid door approach speed");
     reply_=nullptr;
     active_=&i->second;
-    if(!response)if(auto it=replies_.find(i->first);it!=replies_.end()){
+    knockOnly_=!allowEntry;
+    if(allowEntry&&!response)if(auto it=replies_.find(i->first);it!=replies_.end()){
         const auto flag=state.counters.find(FieldProgress::storyKey(it->second.guard));
         if(flag!=state.counters.end()&&flag->second){
             auto& r=it->second;
@@ -294,7 +371,7 @@ bool FieldDoors::tick(scene::AnimationController& animation,uint64_t tick,scene:
             phase_=Phase::Reply;
             return false;
         }
-        if(deferred_||d.exterior){
+        if(deferred_||d.exterior||knockOnly_){
             response_=std::exchange(deferred_,0u);
             active_=nullptr;
             return false;
@@ -354,7 +431,7 @@ bool FieldDoors::tick(scene::AnimationController& animation,uint64_t tick,scene:
 void FieldDoors::arrive(scene::AnimationController& animation,uint64_t tick,uint32_t map,uint32_t point){
     active_=nullptr;reply_=nullptr;
     const auto i=doors_.find({map,point});
-    if(i==doors_.end()||i->second.exterior)return;
+    if(i==doors_.end()||i->second.exterior||i->second.promptOnly)return;
     const auto& d=i->second;
     // The mirrored animation already contains the authored closing arc.
     scene::ClipRequest clip;

@@ -4,12 +4,10 @@ Selectors agree with the individual export_native_field_* authoring tools.
 Avoid importing their workspace-bound front ends into the ISO installer.
 """
 from functools import lru_cache
-import os
-from pathlib import Path
 import re
 import struct
 
-from PIL import Image, ImageFont, ImageDraw
+from PIL import Image
 
 from export_native_combat_hud import decode_plane
 from export_native_combat_portrait import compose
@@ -52,16 +50,36 @@ def _font(data):
     return atlas
 
 
-def _label(name):
-    # These legacy selector labels are native additions, not retail art.
-    font = Path(os.environ.get('WINDIR', 'C:/Windows'))/'Fonts/Gabriola.ttf'
-    if not font.is_file():
-        raise FileNotFoundError('Native profile labels need the Windows Gabriola font.')
-    face = ImageFont.truetype(str(font),176)
-    bounds = face.getbbox(name)
-    width = ((bounds[2]-bounds[0]+23)//4)*4
-    label = Image.new('RGBA',(width,160))
-    ImageDraw.Draw(label).text((8-bounds[0],8-bounds[1]),name,font=face,fill='white')
+# Fixed texture extents belong to the port's legacy selector layouts. The
+# letters themselves come from the same disc font as the native settings UI.
+PROFILE_WIDTHS = {'Custom':444, 'Original':476, 'Remaster':532, 'Remastered':656}
+
+
+def _label(name, font, atlas):
+    from native_dialogue_assets import alphabet
+    if name not in PROFILE_WIDTHS:
+        raise ValueError('Unknown profile label')
+    letters = alphabet(font)
+    advances = unpack_asset(member(font,22))
+    if len(letters) != 304 or len(advances) != len(letters):
+        raise ValueError('Unexpected menu font metrics')
+    # Use the first matching code point, just like export_native_newgame.
+    indices = [letters.index(c) for c in name]
+    if not all(0 < advances[i] <= 32 for i in indices):
+        raise ValueError('Invalid profile glyph advance')
+    line = Image.new('RGBA',(sum(advances[i] for i in indices)+32,32))
+    cursor = 0
+    for i in indices:
+        x,y = i%16*32,i//16*32
+        line.alpha_composite(atlas.crop((x,y,x+32,y+32)),(cursor,0))
+        cursor += advances[i]
+    width = PROFILE_WIDTHS[name]
+    label = Image.new('RGBA',(width,160),'white')
+    # Preserve the common 32px baseline and both transparent side margins.
+    alpha = line.getchannel('A').crop((0,0,cursor,32))
+    mask = Image.new('L',label.size)
+    mask.paste(alpha.resize((width-16,160),Image.Resampling.BILINEAR),(8,0))
+    label.putalpha(mask)
     return label
 
 
@@ -104,6 +122,7 @@ class Art:
     def __init__(self, disc, index):
         self.index = index
         self.read = lru_cache(maxsize=6)(disc.resource)
+        self.menu_font = lru_cache(maxsize=1)(lambda: _font(self.read(26)))
         self.sheet = lru_cache(maxsize=12)(self._sheet)
         self.loaded = lru_cache(maxsize=12)(self._loaded)
         self.icons = lru_cache(maxsize=2)(self._icons)
@@ -141,9 +160,9 @@ class Art:
             image.putalpha(image.getchannel('A').point(lambda a:(a*255+64)//128))
             return image
         if key == 'UI/Fonts/menu':
-            return _font(self.read(26))
+            return self.menu_font()
         if key.startswith('UI/Profiles/'):
-            return _label(key.split('/')[-1].capitalize())
+            return _label(key.split('/')[-1].capitalize(), self.read(26), self.menu_font())
         if key == 'UI/Dialogue/speaker-strip':
             _, pixels = indexed_plane(unpack_asset(self.read(190)),0,1)
             image = Image.frombytes('RGBA',(512,256),pixels).crop((0,193,256,223))
@@ -158,7 +177,7 @@ class Art:
         if key == 'Combat/HUD/PortraitFrame':
             return compose(*common_art(self.read(2),self.index,self.read(203),5))[0]
         if key.startswith('Combat/HUD/'):
-            bank = {'Meters':(4,4),'Fills':(4,2),'Damage':(0,1),'Paper':(4,0),
+            bank = {'Meters':(4,4),'Fills':(4,2),'Damage':(0,1),'Ailments':(0,3),'Paper':(4,0),
                     'Leader':(4,6),'LevelUp':(4,10)}[key.split('/')[-1]]
             return decode_plane(self.loaded(195,17,1),*bank)
         if key == 'UI/Store/choice-balloons':

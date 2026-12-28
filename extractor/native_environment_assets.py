@@ -120,7 +120,7 @@ def material_curve(channel):
                 interpolation='step' if kind==0x49 else 'hermite',keys=keys)
 
 
-def bind_environment(scene,fas,owner):
+def bind_environment(scene,fas,owner,*,in_place=False):
     """Return scene with world color tracks removed, plus explicit bindings.
 
     Source object colors replace local tint; material colors multiply it.
@@ -128,7 +128,9 @@ def bind_environment(scene,fas,owner):
     object-color ownership has a native implementation. All current maps meet
     this condition. Never divide an evaluated color to undo an old curve.
     """
-    scene=copy.deepcopy(scene);rows=[];removed=set();handled=[]
+    if not in_place:
+        scene=copy.deepcopy(scene)
+    rows=[];removed=set();handled=[]
     names={}
     for i,n in enumerate(scene['nodes']):names.setdefault(n.get('source_name',n['name']),[]).append((i,n))
     source=animation(fas,retain_unsupported=True)

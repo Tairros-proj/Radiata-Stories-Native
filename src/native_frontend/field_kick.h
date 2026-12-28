@@ -2,7 +2,9 @@
 #include "animation.h"
 #include "field_effects.h"
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -14,6 +16,7 @@ class AssetProfiles;
 // the active map; durable rewards live in the campaign, not this controller.
 class FieldKick {
 public:
+    std::function<unsigned(unsigned)> freeSpace;
     struct Response {float speed,range,returnRange;};
     using Responses=std::map<std::pair<uint32_t,uint32_t>,Response>;
     const Responses& responses()const{return responses_;}
@@ -21,6 +24,7 @@ public:
     // pointers to its curves. No room or actor-specific animation code.
     static void bind(scene::Scene&,const AssetProfiles&,bool escort=false);
     void restore(scene::AnimationController&,uint64_t tick,uint32_t map,const std::set<uint32_t>& claimed);
+    void resumeProps(scene::AnimationController&,uint64_t tick);
     void load(const std::filesystem::path&);
     void loadEffects(const AssetProfiles& assets){effects_.load(assets);}
     bool tick(scene::AnimationController&,uint64_t tick,uint32_t map,
@@ -47,10 +51,13 @@ private:
         uint32_t id,flag,item,quantity;
         std::string name;
         std::vector<Clip> open,close;
+        std::optional<Clip> idle;
+        bool startIdle=false;
         std::vector<Triangle> footprint;
     };
     std::map<uint32_t,std::vector<Event>> maps_;
     Responses responses_;
+    std::map<size_t,Clip> interrupted_;
     FieldEffects effects_;
     uint32_t item_=0;
     std::string motion_,obtained_,full_,message_;

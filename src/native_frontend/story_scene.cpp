@@ -1,4 +1,6 @@
 #include "story_scene.h"
+#include "combat_entry.h"
+#include "field_bag.h"
 #include "healing.h"
 #include "field_store.h"
 #include "field_menu.h"
@@ -12,12 +14,16 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <cstdlib>
+#include <sstream>
 namespace radiata::frontend {
+float cinematicNear(const scene::Scene&,const scene::Frame&,size_t,size_t);
 namespace {
 gpu::TextureAssets textures(const AssetProfiles& a,const std::filesystem::path& name){return gpu::TextureAssets(a.resolve(name).path,[&a](const auto& name){const auto f=a.resolve(name);return gpu::TextureAssets::File{f.path,f.original};});}
 bool hasWardrobe(const StoryBundle& bundle){
     const auto& name=bundle.name();
-    return name=="trainee"||name=="escort"||name=="meeting"||name=="departure";
+    return name=="trainee"||name=="escort"||name=="meeting"||name=="departure"||
+           name=="summons"||name=="helencia"||name=="elfborder";
 }
 template<class F>void wardrobe(const AssetProfiles& assets,const StoryBundle& bundle,F consume){
     if(!hasWardrobe(bundle))return;
@@ -84,6 +90,9 @@ StoryBundle::StoryBundle(std::string_view component):component_(component){
     else if(component=="escort")directory_="Escort";
     else if(component=="arrival")directory_="Arrival";
     else if(component=="gate")directory_="Gate";
+    else if(component=="summons")directory_="Summons";
+    else if(component=="helencia")directory_="Helencia";
+    else if(component=="elfborder")directory_="ElfBorder";
     else throw std::runtime_error("Unknown native story component");
 }
 std::filesystem::path StoryBundle::scene(std::string_view name)const{leaf(name);return std::filesystem::path("Scenes")/directory_/name;}
@@ -104,14 +113,18 @@ StoryScene::StoryScene(const AssetProfiles& a,const std::filesystem::path& shade
     services_.equipmentShow=[this](uint32_t actor,uint32_t category,double at){equipment_.show(at,world_.find("Actor/"+std::to_string(actor&65535)+":"+std::to_string(actor>>16)),category);};
     services_.equipmentHide=[this](uint32_t actor,uint32_t category,double at){equipment_.hide(at,world_.find("Actor/"+std::to_string(actor&65535)+":"+std::to_string(actor>>16)),category);};
     services_.campaign=campaign;
+    if(component=="summons"||component=="helencia"||component=="elfborder")
+        services_.loadPersonalGear(a.resolve("Config/field-status-gear.txt").path);
     services_.palette=[this](uint32_t actor,uint32_t model,uint32_t index){
         renderer_.selectPalette("Actor/"+std::to_string(actor&65535)+":"+std::to_string(actor>>16)+"/Model/"+std::to_string(model)+"/",index,textures_);
     };
-    if(component=="meeting"){
+    if(component=="meeting"||component=="summons"){
         std::ifstream facing(a.resolve(bundle_.config("facing")).path);
         facing_=RoomFacing::read(facing,world_);
         std::string extra;
         if(facing>>extra)throw std::runtime_error("Trailing story facing selectors");
+    }
+    if(component=="meeting"){
         effects_.load(a);
         services_.fieldEffect=[this](uint32_t actor,uint32_t clip,double at){
             if(actor!=1||clip!=3)throw std::runtime_error("Unbound story contact");
@@ -151,7 +164,7 @@ StoryScene::StoryScene(const AssetProfiles& a,const std::filesystem::path& shade
         if(in>>magic)throw std::runtime_error("Trailing story notice data");
     };
     if(!noticePath.empty())loadNotices(noticePath);
-    if(component=="trainee"||component=="escort")awardArt_.load(a);
+    if(component=="trainee"||component=="escort"||component=="summons"||component=="helencia"||component=="elfborder")awardArt_.load(a);
     if(component=="trainee")loadNotices(a.resolve("Config/field-lines.txt").path);
     // Preparing a scene does not advance it or claim audio. The owner starts
     // its PCM stream only once the first native frame has replaced the movie.
@@ -182,13 +195,16 @@ void StoryScene::advance(double seconds,bool confirm){
             std::cout<<"story_notice id="<<*services_.notice<<" tick="<<nextTick_<<'\n';
             if(notices_.at(*services_.notice).kind==0)acquisition(6,nextTick_);
         }
-        dynamics_.update(player_.frame(double(nextTick_)),nextTick_);
+        const auto pose=player_.frame(double(nextTick_));
+        dynamics_.update(pose,nextTick_);
+        services_.updateSpatial(pose,player_.script().camera().value_or(world_.find("StoryCamera")));
         if(services_.screen.needsCapture())drawAt(double(nextTick_));
         if(lastPages_!=pages()){lastPages_=pages();std::cout<<"story_dialogue_complete pages="<<lastPages_<<" tick="<<nextTick_<<'\n';}
     }
 }
 void StoryScene::beginField(const AssetProfiles& assets,FieldHandoff entry,const StoryScene& source){
     auto save=source.snapshot();
+    save.point=entry.resolvePoint(save.map,save.point);
     // A story-to-story transition already carries a journal, even on New
     // Game. A nonzero map identifies a real field visit (required by saves);
     // an empty wallet or inventory does not identify a new player.
@@ -196,9 +212,16 @@ void StoryScene::beginField(const AssetProfiles& assets,FieldHandoff entry,const
         FieldStore::initialize(assets,save.progress);
         FieldMenu::seedItems(assets,save.progress);
     }
-    save.map=entry.map;save.point=entry.point;
-    beginField(assets,save,false);
-    if(entry.placement){field_->placeFromEvent(*entry.placement);fieldPose_.reset();}
+    save.map=entry.map;
+    std::optional<FieldPlayer::EventPlacement> landing;
+    if(entry.placement){
+        const auto& p=*entry.placement;
+        landing=FieldPlayer::EventPlacement{{{p[0],p[1],p[2]},p[3]},!entry.point};
+    }
+    // A same-map handoff resumes in place. It does not cross a new
+    // area boundary and must not replay the default location banner.
+    if(entry.bannerTicks||!entry.point)arrivalLabelTicks_=entry.bannerTicks;
+    beginField(assets,save,false,landing);
 }
 void StoryScene::continueFromField(FieldSave entry){
     if(nextTick_||field_||fieldOrigin_)throw std::runtime_error("Field event requires a fresh story");
@@ -244,6 +267,14 @@ bool StoryScene::equip(const FieldGear& gear,unsigned slot,unsigned item){
     services_.itemChanges.swap(s.itemChanges);
     services_.campaign->actors.at(1)=s.campaign.actors.at(1);
     syncFieldGear();
+    return true;
+}
+bool StoryScene::discard(const BagRemoval& request){
+    if(!field_||!field_->menuAvailable())return false;
+    auto state=snapshot();
+    if(!request.apply(state))return false;
+    field_->progress().inventory.swap(state.progress.inventory);
+    services_.itemChanges.swap(state.itemChanges);
     return true;
 }
 bool StoryScene::applyHealing(const HealingCatalog& medicine,unsigned item,unsigned actor){
@@ -302,8 +333,10 @@ void StoryScene::syncFieldGear(){
     field_->powerWalk_=fieldGear_->bonus(slots).effects.contains(0x2074);
     walkingParty_=fieldGear_->fieldParty(field_->progress(),slots,services_.companions);
 }
-void StoryScene::beginField(const AssetProfiles& assets,const FieldSave& entry,bool restore){
+void StoryScene::beginField(const AssetProfiles& assets,const FieldSave& entry,bool restore,
+                            std::optional<FieldPlayer::EventPlacement> placement){
     if(nextTick_||field_)throw std::runtime_error("Field requires fresh scene clocks");
+    if(restore&&placement)throw std::runtime_error("Competing field placements");
     scene::orientFieldSurfaces(world_);
     renderer_.setParticleMaterial("FieldFX/find/",scene::Blend::Add,true);
     renderer_.setParticleMaterial("Actor/2126:100/Model/1/",scene::Blend::Alpha,true);
@@ -314,9 +347,18 @@ void StoryScene::beginField(const AssetProfiles& assets,const FieldSave& entry,b
     services_.itemChanges=entry.itemChanges;
     services_.equippedItems=entry.equippedItems;
     services_.schedules=entry.schedules;
-    field_=std::make_unique<FieldPlayer>(assets,bundle_.config("fields"),player_.script().animation(),entry.map,entry.point,entry.progress);
+    field_=std::make_unique<FieldPlayer>(assets,bundle_.config("fields"),player_.script().animation(),player_.fieldFaces(),
+                                         entry.map,entry.point,entry.progress,placement);
+    field_->placedRoot_=[this](size_t actor,scene::Vec3 delta){services_.placedRoot(actor,delta);};
     if(restore)field_->restore(entry);
     fieldGear_=std::make_shared<FieldGear>(assets);
+    // Queries run on award, not every tick. Use the authoritative item
+    // deltas and worn slots, including equipment changed after map entry.
+    auto bag=std::make_shared<BagCatalog>(assets);
+    field_->kick_.freeSpace=field_->earth_.freeSpace=[this,bag](unsigned id){
+        const auto state=snapshot();
+        return bag->space(state,fieldGear_->current(state),id);
+    };
     syncFieldGear();
     guests_.load(assets.modDirectory(),guestSelection_,world_,renderer_);
     fieldDialogue_=std::make_unique<FieldDialogue>(assets,*field_,player_,*sound_,font_,panels_);
@@ -337,18 +379,42 @@ void StoryScene::acquisition(uint32_t cue,uint64_t tick){
     sound_->effect(0,cue,cue==7?127:112,64,0x10000000);
     std::cout<<"field_award_sound cue="<<cue<<" tick="<<tick<<'\n';
 }
+#include "field_reference.inl"
+void StoryScene::drawRoadTransition(float tick,uint32_t seed){
+    using Entry=scene::CombatEntry;
+    renderer_.radialTransition(tick,Entry::build,Entry::release,Entry::dissolve,Entry::sweepAngle(seed),Entry::nominalClose);
+    renderer_.renderCanvas({},false);
+}
 void StoryScene::move(double seconds,FieldInput input){
     if(!field_||!std::isfinite(seconds)||seconds<0||seconds>1)throw std::runtime_error("Invalid field update");
+    constexpr uint32_t stageImpact=0x13000000;
     fieldPose_.reset();
+    catchupPoses_.clear();
     ticks_+=seconds*60;pendingConfirm_|=input.confirm;pendingKick_|=input.kick;
+    pendingFieldSkip_|=input.skipScene&&field_->canSkipScene();
     for(;double(nextTick_)<=ticks_;++nextTick_){
         input.confirm=pendingConfirm_;pendingConfirm_=false;
         input.kick=pendingKick_;pendingKick_=false;
         const bool leaving=field_->leaving();
         const auto music=soundingMap_?field_->music():0u;
         const bool showing=!field_->reward().empty();
+        input.skipScene=pendingFieldSkip_&&field_->canSkipScene();
+        pendingFieldSkip_=false;
+        if(input.skipScene){
+            input.confirm=input.kick=false;
+            fieldDialogue_->cancel();
+            // Do not let a suspended mine impact ring again on battle
+            // return. Door, reward and ambience channels are independent.
+            sound_->stopEffects(stageImpact,UINT32_MAX);
+            // A skipped cinematic may be holding black between shots.
+            // Normal transfer fades, if any, are issued below this tick.
+            services_.screen.fade(nextTick_,0,false,false);
+        }
+        // Cancellation drops the active page, not the simulation clock.
+        // Tick the empty timeline too, so the next page sees no missing tick.
         input.confirm=fieldDialogue_->advance(nextTick_,input.confirm);
         const float beforeDistance=field_->distance_;
+        const auto priorCue=field_->cue_;
         field_->tick(nextTick_,input,guests_.obstacles());
         if(services_.campaign&&field_->distance_>beforeDistance){
             const auto travel=field_->distance_-beforeDistance;
@@ -364,7 +430,7 @@ void StoryScene::move(double seconds,FieldInput input){
         if(services_.clock[1]!=field_->progress().clock[1])
             fieldGear_->forms.remember(field_->progress(),services_.companions);
         services_.clock=field_->progress().clock;
-        if(field_->storyEvent())break;
+        if(field_->storyEvent()||field_->nextField())break;
         if(field_->encounter())ticks_=double(nextTick_);
         fieldDialogue_->sync(nextTick_);
         if(field_->announcementAge()==1){
@@ -377,6 +443,19 @@ void StoryScene::move(double seconds,FieldInput input){
         if(!showing&&!field_->reward().empty())acquisition(field_->rewardItem()==UINT32_MAX?15:6,nextTick_);
         if(field_->takeCredit())acquisition(15,nextTick_);
         const auto [bank,doorSound,volume]=field_->takeDoorSound();
+        // Timed gates have a tagged positional loop. Neither the ambient
+        // map mix nor ordinary door impacts own that channel.
+        const auto& moving=field_->doors_.movingSound();
+        constexpr uint32_t movingTag=0x12000000;
+        if(movingGateBank_&&(!moving||moving->sound.bank!=movingGateBank_)){
+            sound_->stopEffects(movingTag,0xffffffff);
+            movingGateBank_=0;
+        }
+        if(!movingGateBank_&&moving){
+            const auto& s=moving->sound;
+            services_.spatialEffect(moving->source,s.bank,s.cue,uint8_t(s.volume),movingTag);
+            movingGateBank_=s.bank;
+        }
         if(doorSound){
             sound_->effect(bank,doorSound,volume,64,0x10000000);
             std::cout<<"field_door_sound bank="<<bank<<" cue="<<doorSound<<" tick="<<nextTick_<<'\n';
@@ -387,12 +466,20 @@ void StoryScene::move(double seconds,FieldInput input){
             services_.screen.fade(nextTick_,field_->fadeTicks(),false,false);
             if(auto* c=services_.campaign){
                 const auto& site=field_->site();
-                c->eventVariables[site.variable]+=site.increment;
+                // Task locals (1000+) belong to 800/5, not the campaign.
+                // A forced morning transfer even bypasses the local add.
+                if(site.variable<1000)c->eventVariables[site.variable]+=site.increment;
                 for(auto& [who,stats]:c->actors)if(who==1)stats.hp=stats.maxHp;
             }
         }
         if(!leaving&&field_->leaving())services_.screen.fade(nextTick_,field_->exitFade()-1,true,true);
-        if(leaving&&!field_->leaving())services_.screen.fade(nextTick_,13,false,false);
+        if(leaving&&!field_->leaving())services_.screen.fade(nextTick_,field_->arrivalFade(),false,false);
+        // A same-map cinematic can own both ends of a transfer. Its
+        // requested fade replaces the generic field transition this tick.
+        if(const auto fade=field_->shotScreen_){
+            services_.screen.fade(nextTick_,fade->duration,fade->out,fade->out);
+            field_->shotScreen_.reset();
+        }
         // A dialogue tick can issue several effects and music changes.
         // Keep their original order and suppress the destination's default
         // track while a scripted score owns the field.
@@ -400,9 +487,17 @@ void StoryScene::move(double seconds,FieldInput input){
         for(const auto& a:field_->shotAudio_){
             using S=EarthStory::StageAudio;
             switch(a.op){
-            case S::Effect:
-                sound_->effect(a.source,a.id,uint8_t(a.gain),uint8_t(a.pan),0x10000000);
+            case S::Effect:{
+                if(input.skipScene)break;
+                const bool loop=sound_->loopingEffect(a.source,a.id);
+                const auto tag=loop?0x11000000:stageImpact;
+                if(a.actor)
+                    services_.spatialEffect(world_.find("Actor/"+std::to_string(a.actor)+":0"),
+                                            a.source,a.id,uint8_t(a.gain),tag);
+                else sound_->effect(a.source,a.id,uint8_t(a.gain),uint8_t(a.pan),tag);
+                shotLoopPlaying_|=loop;
                 break;
+            }
             case S::Music:
                 if(!field_->shotScore_&&a.source!=0)sound_->stop(0,0);
                 sound_->prepare(a.source,a.id,a.gain);sound_->start(a.source);
@@ -412,7 +507,14 @@ void StoryScene::move(double seconds,FieldInput input){
             case S::ResumeField:resume=true;field_->shotScore_=false;break;
             }
         }
+        if(field_->cue_&&(field_->cue_!=priorCue||!field_->shotAudio_.empty()||nextTick_%120==0))
+            sound_->anticipate(field_->earth_.nextScore(field_->progress(),field_->shotClose_!=0,field_->shotStep_));
         field_->shotAudio_.clear();
+        // Normal cuts can leave impacts ringing; never carry loops over.
+        if(shotLoopPlaying_&&(!field_->stagedScene()||field_->encounter()||leaving||field_->leaving())){
+            sound_->stopEffects(0x11000000,0xffffffff);
+            shotLoopPlaying_=false;
+        }
         if(!field_->shotScore_&&(resume||(soundingMap_!=field_->map()&&music!=field_->music()))){
             sound_->prepare(0,field_->music(),25000);sound_->start(0);
         }
@@ -429,10 +531,27 @@ void StoryScene::move(double seconds,FieldInput input){
         player_.updateField(nextTick_);
         // Physics and guest collision only read visibility and transforms,
         // not face UVs or morphs. Keep their raw pose for particle births.
-        auto frame=player_.script().animation().evaluate(double(nextTick_));
+        auto& rig=player_.script().animation();
+        auto frame=field_->shotAim_?rig.evaluateWithAimUpdate(double(nextTick_)):rig.evaluate(double(nextTick_));
+        if(movingGateBank_)services_.updateSpatial(frame,field_->camera());
+        static const bool reference=std::getenv("RADIATA_REFERENCE_TRACE")!=nullptr;
+        if(reference)traceField(frame,nextTick_);
         if(guests_.loaded())guests_.update(field_->map(),frame,double(nextTick_));
         dynamics_.update(frame,nextTick_);
         if(ticks_==double(nextTick_))fieldPose_.emplace(std::move(frame));
+        else if(!world_.emitters.empty()&&ticks_-double(nextTick_)<=14){
+            // Particle birth samples are integral even when presentation
+            // missed a slot. Keep the raw emitter pose, not a copy of the
+            // field's full skeleton or skinning data, for this batch only.
+            scene::Frame saved;
+            saved.ticks=float(nextTick_);
+            saved.nodes=std::move(frame.nodes);
+            saved.animationTicks=std::move(frame.animationTicks);
+            saved.emissionRates=std::move(frame.emissionRates);
+            saved.morphWeights=std::move(frame.morphWeights);
+            saved.birthControls=std::move(frame.birthControls);
+            catchupPoses_.push_back(std::move(saved));
+        }
     }
 }
 void StoryScene::drawNotice(std::vector<scene::CanvasSprite>& out,const Notice& n)const{
@@ -462,17 +581,25 @@ void StoryScene::drawAt(double tick){
     auto frame=reuse?*fieldPose_:player_.frame(tick);
     if(reuse&&player_.fieldFaces().count())player_.fieldFaces().apply(frame,tick);
     dynamics_.apply(frame);environment_.apply(frame,services_.clock);
+    if(!field_)frame.environmentColour=services_.environmentColour(tick);
     costume_.apply(frame);
+    if(field_){
+        field_->blendPropTransfers(frame,tick);
+        field_->supportDroppedProps(frame);
+        field_->applyCameraVibration(frame,tick);
+    }
     const auto camera=field_?field_->camera():player_.script().camera().value_or(world_.find("StoryCamera"));
     detail_.select(frame,camera);
     auto shadows=shadows_.evaluate(frame);
     // A spotlight can contribute 100% of a light's direct component.
     // Preserve the ambient contribution on the receiver in interior fields.
-    if(field_||!notices_.empty())for(auto& draw:shadows.draws)draw.opacity*=.29f;
+    if(field_||!notices_.empty())for(auto& draw:shadows.draws)draw.applyFieldAmbient();
     if(field_){
         field_->applyFacing(frame);
         guests_.submit(field_->map(),frame,shadows_,tick,renderer_);
         world_.nodes[field_->camera()].nearPlane=field_->fieldNear(frame);
+        if(field_->shotCamera_)
+            world_.nodes[*field_->shotCamera_].fitSkeletalNearPlane=!field_->earth_.scriptedRoom();
         FieldEffects::orient(frame,world_,field_->camera());
         auto inset=field_->inset(frame);
         const auto& view=renderer_.layout();
@@ -488,10 +615,12 @@ void StoryScene::drawAt(double tick){
         }
         renderer_.render(frame,field_->camera(),[this,reuse,tick](float at){
             if(reuse&&at==tick)return std::move(*fieldPose_);
+            for(auto& p:catchupPoses_)if(p.ticks==at&&!p.nodes.empty())return std::move(p);
             return player_.script().animation().evaluate(at);
         },
             &services_.screen,&shadows,0,true,inset?&*inset:nullptr);
         fieldPose_.reset();
+        catchupPoses_.clear();
         sprites.clear();
         // A staged field shot uses the story matte even when its RMF
         // directs us to keep the speaker in the world. The overlay spans
@@ -513,13 +642,15 @@ void StoryScene::drawAt(double tick){
                 awardArt_.append(sprites,font_,notices_.at(id).lines.front(),id,field_->announcementAge());
         }
         else if(!field_->reward().empty())awardArt_.append(sprites,font_,field_->reward(),field_->rewardItem(),field_->rewardAge());
-        else if(!field_->shopping()&&!field_->leaving()&&!field_->atFlag()&&tick-field_->arrived()<180){
+        else if(!field_->shopping()&&!field_->leaving()&&!field_->atFlag()&&
+                tick-field_->arrived()<(field_->arrived()?180u:arrivalLabelTicks_)){
             anchor=Layout::Right;
             const auto& name=field_->label();
             const float scale=name.size()>19?.70f:.88f;
             auto letters=font_.typeset(name,uint32_t(4096*scale),4096);
             if(!letters.empty()){
-                const float alpha=std::min({1.f,float(180-tick+field_->arrived())/24,float(tick-field_->arrived())/14});
+                const unsigned duration=field_->arrived()?180:arrivalLabelTicks_;
+                const float alpha=std::min({1.f,float(duration-tick+field_->arrived())/24,float(tick-field_->arrived())/14});
                 font_.appendPositioned(sprites,letters,606-letters.back().bounds[0],54,{.83f,.94f,.39f,alpha});
                 BitmapFont::outline(sprites,0,panels_.find("dialogue/outline"));
             }
@@ -528,6 +659,18 @@ void StoryScene::drawAt(double tick){
         renderer_.renderCanvas(sprites,false);return;
     }
     RoomFacing::apply(facing_,frame,camera);
+    // Shared event camera inherits a field lens on load. Recompute the
+    // projector plane for each shot, including when the map changes.
+    if((component()=="summons"||component()=="helencia"||component()=="elfborder")&&!frame.cameraFov.empty()){
+        for(size_t i=0;i<world_.nodes.size();++i){
+            const auto& root=world_.nodes[i];
+            if(root.parent>=0||!frame.nodes[i].visible||!root.name.starts_with("Map/"))continue;
+            auto& lens=world_.nodes[camera];
+            lens.fitSkeletalNearPlane=false;
+            lens.nearPlane=cinematicNear(world_,frame,camera,i);
+            break;
+        }
+    }
     renderer_.render(frame,camera,
         [this](float at){return player_.script().animation().evaluate(at);},&services_.screen,&shadows,lensEffects_,true);
     std::vector<scene::CanvasSprite> sprites;
@@ -560,7 +703,9 @@ void StoryScene::skipToContinuation(){
     // A fresh owner prevents replaying partly prepared battle arithmetic.
     SceneServices destination(world_,sound_);
     destination.clock=services_.clock;
+    destination.personalGear=services_.personalGear;
     if(fieldOrigin_){
+        destination.clock=fieldOrigin_->progress.clock;
         destination.itemChanges=fieldOrigin_->itemChanges;
         destination.equippedItems=fieldOrigin_->equippedItems;
         destination.schedules=fieldOrigin_->schedules;

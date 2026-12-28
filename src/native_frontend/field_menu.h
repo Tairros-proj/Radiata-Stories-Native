@@ -1,6 +1,7 @@
 #pragma once
 #include "asset_profiles.h"
 #include "field_save.h"
+#include "field_bag.h"
 #include "field_panel.h"
 #include "field_gear.h"
 #include "healing.h"
@@ -13,15 +14,17 @@ namespace radiata::frontend {
 // Stats and inventory are read from a suspended field snapshot. Explicit
 // changes (e.g. reading a new contact) are sent back as individual events.
 class FieldMenu {
+    friend class FieldStore;
 public:
     enum Page {Closed,Root,MemberSelect,Status,Items,Settings,Friends,Biography,Detail,
-               GearList,GearSlot,ComboList,ItemAction,ItemTarget,ItemConfirm,ItemRecovery};
+               GearList,GearSlot,ComboList,ItemAction,ItemTarget,ItemConfirm,ItemRecovery,DiscardCount,DiscardConfirm};
     struct Result {
         int sound=-1;
         bool load=false,changed=false;
         unsigned readContact=0,item=0,actor=0;
         unsigned gearSlot=0,gearItem=0; // One-based slot, zero item unequips.
         FieldGear::Chain combo;
+        BagRemoval discard;
     };
     FieldMenu(const AssetProfiles&,const gpu::TextureAssets&,NativeMenu&,const NativeMenuArtwork&,const paf::Panel&);
     static void seedItems(const AssetProfiles&,FieldProgress&);
@@ -39,7 +42,7 @@ public:
         case Items:case GearList:return MenuScroll::list(held,index_,rows_.size(),first_,8);
         case ComboList:return MenuScroll::list(held,index_,rows_.size());
         case Friends:return MenuScroll::list(held,contact_,book_.size());
-        case Closed:case Detail:case Biography:case ItemAction:case ItemRecovery:return MenuScroll::Off;
+        case Closed:case Detail:case Biography:case ItemRecovery:return MenuScroll::Off;
         default:return MenuScroll::Row;
         }
     }
@@ -101,6 +104,11 @@ private:
     bool sorted_=false;
     bool inBattle_=false;
     unsigned heldItem_=0,answer_=0;
+    unsigned action_=0,discardCount_=0,discardLimit_=0;
+    bool canUse_=false;
+    bool equippedRow(unsigned row)const;
+    BagRemoval removal()const;
+    void refreshRows();
     HealingCatalog medicine_;
     FieldGear gear_;
     unsigned gearSlot_=0;

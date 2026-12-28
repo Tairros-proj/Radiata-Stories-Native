@@ -8,12 +8,14 @@ Distance and roll intervals are half-open. A timer pair is either a random
 are the caster's pre-strike withdrawal (gap,timeout), NOT its recovery.
 Conditional utility/guard lanes remain distinct from ordinary attacks.
 V3 adds self/ally healing, including the separate targeted order predicates.
+The appended duel section uses the same behavior parser, but an independent
+enemy roster, equipped motion bank, and lists of playable selector actions.
 Does not execute the player order menu, curative status or guard-counter hooks.
 """
 import struct
 
 import iso_recruits
-from native_combat_action_profile import action_profile
+from native_combat_action_profile import action_profile, selection_key
 from native_combat_behavior import behavior
 from native_combat_motion_events import motion_combat_commands
 from native_combat_strike import strike_schedule
@@ -644,6 +646,83 @@ def _valkyrie(rows,index,group,low,high):
     return (0,0,1,0,0,0),lanes
 
 
+def _policy_rows(actor, graph, bank, links, rows, index, bands, *, direct=False, selectors=()):
+    mode, first, second, frame = links
+    for low, high, group in bands:
+        state = graph['groups'][group]
+        miss, hit, wait = _combo(rows, index, state, mode)
+        combo = (second, frame, miss, hit) if second and (miss or hit) else (0,0,0,0)
+        movement, lanes = (_valkyrie(rows,index,state,low,high) if direct
+                           else _policy(rows, index, state, mode, bank))
+        yield (actor, low, high, first, *combo, wait, *movement, len(lanes), *selectors), lanes
+
+
+def _duel_fighters(src):
+    """Resolve the actual task-300 opponents, including guards sent instead of the resident."""
+    from iso_challenges import _bindings
+    from iso_mission_visual import DUEL, road_fighters
+    instances = set()
+    for binding in _bindings(src.disc).values():
+        counts = {}
+        for enemy in binding['enemies']:
+            actor = enemy['actor']
+            instance = counts.get(actor,100)
+            instances.add(actor | instance<<16)
+            counts[actor] = instance+1
+    slots = {}
+    for identity,model,slot in road_fighters(src,DUEL):
+        if identity < 65536:
+            continue  # The friendly party is loaded into the very same scene.
+        actor = identity & 65535
+        require(identity in instances and slots.setdefault(actor,(model,slot))==(model,slot),
+                'Unbound or ambiguous duel opponent')
+        instances.remove(identity)
+    require(slots and not instances, 'Missing duel opponent motion bank')
+    return sorted(slots.items())
+
+
+def _duel_selectors(page, bank):
+    """Property 6 drives the stance; selectors 108/103 have separate playable lists."""
+    available = members(bank)
+    actions = {a['action']:a for a in page['actions']}
+    ordinary, utility = [], []
+    for entry in action_profile(page['actions'],page['default_actions'])['entries']:
+        clip = entry['source_action']
+        if entry['category'] in (0,1):
+            require(2*clip in available and 2*clip+1 in available, 'Missing duel opener motion')
+            ordinary.append(clip)
+        elif entry['category']==3:
+            # No direct attack or effect parameters on these utility actions.
+            # A breath visual (4072) or guard call (4045) does not by itself
+            # establish a damaging contact. Keep the 103 roll but no opener.
+            action = actions[clip]
+            require(entry['source_action_type']==5 and all(
+                not (p['parameter_u8_03'] or p['parameter_u16_04'] or p['parameter_u16_08'] or
+                     p['parameter_u16_1a'] or any(k or v for k,v in p['effect_pairs']))
+                for p in action['parameters']), 'Unresolved duel utility action')
+    require(ordinary, 'No ordinary duel attack')
+    return (len(ordinary),len(utility),*ordinary,*utility)
+
+
+def _duel_decisions(src, catalog):
+    lines = []
+    count = 0
+    for actor,(model,slot) in _duel_fighters(src):
+        sections = techniques(unpack_asset(member(catalog,actor)))['sections']
+        key = selection_key(model,None)
+        page, = (s for s in sections if all(x in (0,k) for x,k in zip(s['selectors'],key)))
+        bank = src.component(actor,3,slot)
+        links = _links(page,bank)
+        selectors = _duel_selectors(page,bank)
+        require(links[1] in selectors[2:], 'Duel opening attack absent from selector 108')
+        graph = behavior(src.component(actor,8,1))
+        for fields,lanes in _policy_rows(actor,graph,bank,links,*_profiles(graph),selectors=selectors):
+            lines.append(' '.join(map(str,fields)))
+            lines.extend(' '.join(map(str,lane)) for lane in lanes)
+            count += 1
+    return [f'RADIATA_DUEL_DECISIONS_V1 {count}', *lines]
+
+
 def decisions(src):
     catalog = unpack_asset(src.read(183))
     lines = []
@@ -657,7 +736,7 @@ def decisions(src):
         page, = (s for s in sections if all(x in (0, value) for x,value in
                  zip(s['selectors'], (0, model if model&1 else model-1, 0))))
         bank = src.component(actor, 3, slot)
-        mode, first, second, frame = _links(page, bank)
+        links = _links(page, bank)
         graph = behavior(src.component(actor, 8, 1))
         rows, index, bands = _profiles(graph)
         table = _support(src,actor,page,bank,graph,rows,index,bands) if actor in (53,57,68) else []
@@ -669,12 +748,8 @@ def decisions(src):
         if actor==238:
             require(bands==[(1,100,7)],'Changed direct policy')
             bands=[(1,50,7),(51,100,7)]
-        for low, high, group in bands:
-            miss, hit, wait = _combo(rows, index, graph['groups'][group], mode)
-            combo = (second, frame, miss, hit) if second and (miss or hit) else (0,0,0,0)
-            movement, lanes = (_valkyrie(rows,index,graph['groups'][group],low,high)
-                               if actor==238 else _policy(rows, index, graph['groups'][group], mode, bank))
-            lines.append(' '.join(map(str,(actor, low, high, first, *combo, wait, *movement, len(lanes)))))
+        for fields,lanes in _policy_rows(actor,graph,bank,links,rows,index,bands,direct=actor==238):
+            lines.append(' '.join(map(str,fields)))
             lines.extend(' '.join(map(str, lane)) for lane in lanes)
             count += 1
     require(count, 'No field companions')
@@ -683,4 +758,5 @@ def decisions(src):
         lines.extend(table)
     lines.append(f'RADIATA_CAPTAINS_V1 {len(captains)}')
     lines.extend(' '.join(map(str,row)) for row in captains)
+    lines.extend(_duel_decisions(src,catalog))
     return ('\n'.join([f'RADIATA_PARTY_DECISIONS_V3 {count}', *lines])+'\n').encode('ascii')

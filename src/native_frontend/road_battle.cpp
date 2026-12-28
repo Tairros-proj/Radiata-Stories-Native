@@ -1,9 +1,11 @@
 #include "road_battle.h"
+#include "field_bag.h"
 #include "costume.h"
 #include "road_contact.h"
 #include "world_materials.h"
 #include "combat_entry.h"
 #include "combat_travel.h"
+#include "combat_steering.h"
 #include <fstream>
 #include <format>
 #include <iomanip>
@@ -81,11 +83,33 @@ gpu::TextureAssets arenaArt(const AssetProfiles& a,bool challenge,const PartyPac
     return atlas;
 }
 }
+std::set<std::string> RoadBattle::motionOwners(const RoadEncounter& encounter,const FieldSave& save,
+                                                const RoadCalls& calls,uint32_t roll){
+    std::set<std::string> owners{"Actor/1:0"};
+    // Recruits, equipment and allied summons have independent banks. Select
+    // whole owners here, not a subset of attacks: recoil, victory poses and
+    // style-specific item animations must stay available to each instance.
+    if(!encounter.challenger)for(auto actor:save.companions)
+        owners.insert(std::format("Actor/{}:0",actor));
+    std::map<unsigned,unsigned> counts;
+    for(const auto& e:encounter.enemies){
+        check(e.divisor&&e.chance<=100,"Invalid formation probability");
+        if((roll/e.divisor)%100>=e.chance)continue;
+        ++counts[e.id];
+    }
+    for(auto [id,n]:counts){
+        // A call reuses this enemy's species but needs fresh slots after
+        // earlier copies die. Reserve the complete call bank up front.
+        if(const auto* rule=calls.find(id))n=std::max(n,rule->cap);
+        for(unsigned i=0;i<n;++i)owners.insert(std::format("Actor/{}:{}",id,100+i));
+    }
+    return owners;
+}
 RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shader,std::shared_ptr<gpu::PresentationMailbox> mailbox,
-    const RoadEncounter& encounter,FieldSave save,const GameSettings& settings,uint32_t seed,StoryScene* outgoing):
+    const RoadEncounter& encounter,FieldSave save,const GameSettings& settings,uint32_t seed,StoryScene* outgoing,bool preparing):
     save_(std::move(save)),challenger_(encounter.challenger),medicine_(a),theft_(a),rng_(seed),damageRandom_(seed),sound_(SceneAudio::load(a,"Config/roadbattle-audio.txt")),attacks_(a),
     vocals_(a,settings.get("voices")!=2),voicesEnabled_(settings.get("voices")!=2),
-    chain_(a,1),winEvent_(a),lossEvent_(a),gear_(a),loadout_(gear_.current(save_)),equipmentDelta_(gear_.adjustment(loadout_)),
+    chain_(a,1),winEvent_(a),lossEvent_(a),gear_(a),bagCatalog_(a),loadout_(gear_.current(save_)),equipmentDelta_(gear_.adjustment(loadout_)),
     partyPacks_(partyPacks(save_,challenge(),a,summons_,gear_.forms)),gearPacks_(gearPacks(gear_,loadout_)),world_(arena(a,challenge(),partyPacks_,gearPacks_)),
     marker_(a,world_),effects_(a,world_,challenge()?"Config/duel-effects.txt":"Config/roadbattle-effects.txt",
                               challenge()?"Config/duel-casts.txt":"Config/roadbattle-casts.txt"),
@@ -111,8 +135,12 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
     walls_=std::make_unique<scene::CombatMapBoundary>(a.resolve(std::format("Combat/Maps/map-{:04}.rboundary",map)).path);
     scenery_.emplace(world_,a.resolve(std::format("Combat/Maps/map-{:04}.rvisibility",map)).path);
     bindActorModels(a,challenge()?"Config/duel-models.txt":"Config/roadbattle-models.txt",anim_);
+    // Formation selection is the first field-battle RNG draw. Share that
+    // exact roll with spawn; the loader must not consume another draw.
+    const auto roll=rng_();
+    const auto owners=motionOwners(encounter,save_,calls_,roll);
     size_t bytes=0;
-    bindActorMotions(a,challenge()?"Config/duel-cast-motions.txt":"Config/roadbattle-cast-motions.txt",anim_,bytes);
+    bindActorMotions(a,challenge()?"Config/duel-cast-motions.txt":"Config/roadbattle-cast-motions.txt",anim_,bytes,owners);
     equipment_.load(a.resolve(challenge()?"Config/duel-equipment.txt":"Config/roadbattle-equipment.txt").path);
     if(loadout_[0]!=gear_.base()[0]){
         bindActorModels(a,gearPacks_.front()/"models.txt",anim_);
@@ -148,7 +176,7 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
              "Incomplete fighter record");
         for(unsigned hand=0;hand<2;++hand){
             unsigned count,previous=hand?f.second:f.first;
-            check(bool(fighters>>count)&&count<16&&(!count||(hand?f.other:f.projectile)),"Invalid shot count");
+            check(bool(fighters>>count)&&count<16&&(!(count%2)||(hand?f.other:f.projectile)),"Invalid strike count");
             while(count--){
                 unsigned age;
                 check(bool(fighters>>age)&&age>previous&&age<65536,"Invalid shot sequence");
@@ -193,7 +221,7 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
         f.second=windows.front().open;f.finish=windows.back().close;
     }
     std::ifstream strikes(a.resolve("Config/roadbattle-strikes.txt").path);
-    loadStrikes(strikes);
+    loadStrikes(strikes,owners);
     for(const auto& [id,move]:style_.moves){
         // Give learned attacks the same per-motion cursor as resident
         // attacks. The two sources overlap for the starter chain.
@@ -206,7 +234,7 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
         strike.projectile=move.projectile;
     }
     partyMoves_.load(a.resolve("Config/party-actions.txt").path,strikes_);
-    if(!challenge()){
+    {
         std::ifstream homing(a.resolve("Config/party-homing.txt").path);
         loadHoming(homing);
     }
@@ -225,8 +253,12 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
         const auto& f=stats.at(key);auto e=spawns.at(marker);
         Body b{};b.info=f;b.pos=e.position;b.yaw=e.yaw;
         if(!ally&&f.actor<=304)b.theft.personal=theft_.personal(f.actor,medicine_,damageRandom_);
-        b.conditions=conditions_.at(f.actor);
-        const auto conditional=b.conditions.attributeBonus(save_.progress.clock[1]);
+        const auto& initial=conditions_.at(f.actor);
+        b.conditions=ally?initial.trained(save_.progress.counters,f.actor):initial;
+        const auto conditional=b.conditions.statChange(save_.progress.clock[1]);
+        b.info.passives.autoCure+=b.conditions.delta(0x37);
+        b.info.passives.displacementResistance+=b.conditions.delta(0x4d);
+        b.info.maxHp+=b.conditions.delta(0x6c);
         b.info.strength+=conditional[0];b.info.defense+=conditional[1];
         b.info.evade+=conditional[2];b.info.luck+=conditional[3];
         const auto* form=ally?gear_.forms.selected(save_,f.actor):nullptr;
@@ -256,7 +288,14 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
             for(unsigned i=1;i<=10;++i)if(kit.resist[i]==100)b.conditions.permanentImmunity|=1u<<i;
         }
         if(ally)b.conditions.apply(save_.progress.ailment(f.actor));
-        if(!ally&&!decisions_.hostile(f.actor)&&!bosses_.find(f.actor))b.cooldown=15+rng_()%24;
+        if(!ally&&challenge()){
+            const auto* duel=decisions_.partner(f.actor,1,1,true);
+            check(duel,"Unresolved resident combat selector");
+            for(auto clip:duel->strikes){
+                check(strikes_.contains({f.actionPage(),clip}),"Missing duel strike");
+                attacks_.technique(f.actor,clip);
+            }
+        }else if(!ally&&!decisions_.hostile(f.actor)&&!bosses_.find(f.actor))b.cooldown=15+rng_()%24;
         b.node=world_.find("Actor/"+std::to_string(f.actor)+":"+std::to_string(f.instance));
         if(ally&&!f.hurtNode.empty())
             b.hurt=world_.find(world_.nodes[b.node].name+"/Model/"+std::to_string(f.model)+"/"+f.hurtNode);
@@ -286,7 +325,6 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
     reserveSummons(a);
     allies_=bodies_.size();
     std::map<unsigned,unsigned> counts;
-    const auto roll=rng_();
     for(const auto& e:encounter.enemies){
         if((roll/e.divisor)%100>=e.chance)continue;
         const auto id=e.id|((100+counts[e.id]++)<<16);
@@ -329,15 +367,21 @@ RoadBattle::RoadBattle(const AssetProfiles& a,const std::filesystem::path& shade
         auto f=a.resolve(path);return gpu::TextureAssets::File{f.path,f.original};
     },gpu::TextureAssets::Storage::Streamed);
     dialogue_=std::make_unique<CombatDialogue>(a,font,world_,anim_,members,settings.get("voices"));
+    // Only one map theme can play; keep both possible result stings ready
+    // so an outcome never needs the other maps' music or a first-time load.
+    if(!challenge())lossEvent_.preload(*sound_);
+    sound_->prepare(1,winEvent_.music,winEvent_.volume);
     sound_->prepare(0,encounter.music,25000);
-    if(outgoing){
-        outgoing->retainForTransition(renderer_);
-        entryTick_=0;
-        entryAngle_=scene::CombatEntry::sweepAngle(seed);
-        sound_->effect(0,99,112,64,0);
-    }else sound_->start(0);
+    if(outgoing)takeEntry(*outgoing,0,seed,true);
+    else if(!preparing)sound_->start(0);
     pose();
     std::cout<<"road_battle map="<<map<<" encounter="<<encounter.formation<<" team="<<partySize_<<" enemies="<<bodies_.size()-allies_<<'\n';
+}
+void RoadBattle::takeEntry(StoryScene& story,double elapsed,uint32_t seed,bool playCue){
+    story.retainForTransition(renderer_);
+    entryTick_=std::clamp(elapsed,0.,double(scene::CombatEntry::build));
+    entryAngle_=scene::CombatEntry::sweepAngle(seed);
+    if(playCue)sound_->effect(0,99,112,64,0);
 }
 size_t RoadBattle::target(size_t i,float yaw,bool steer)const{
     size_t best=i;float score=1e9f;
@@ -380,6 +424,7 @@ void RoadBattle::play(Body& b,unsigned id,bool loop){
     req.rootTranslation=!loop&&(b.swing||id==10)&&anim_.hasMotionTravel(key);
     if(b.swing)req.blendTranslation=false;
     anim_.requestMotion(double(tick_),key,req);b.clip=id;
+    b.critical={}; // new action, not a fresh contact window in the same action
 }
 void RoadBattle::displace(Body& b,Point next){
     next[1]=b.pos[1];
@@ -387,7 +432,11 @@ void RoadBattle::displace(Body& b,Point next){
     for(auto& other:bodies_)if(&b!=&other&&other.live.hp&&dist(next,other.pos)<65){
         auto a=angle(other.pos,next);next[0]=other.pos[0]+65*std::sin(a);next[2]=other.pos[2]+65*std::cos(a);
     }
-    if(!walls_->crossings({b.pos[0],b.pos[1],b.pos[2]},{next[0],next[1],next[2]}).count)b.pos=next;
+    // Resolve the combined animation, recoil and body push on the actual
+    // anchor. Battle movement caches the first RTA 0x20 volume at setup;
+    // the field MoveAtr and the live weapon envelope have different radii.
+    const auto safe=walls_->sweep({b.pos[0],b.pos[1],b.pos[2]},{next[0],next[1],next[2]},b.info.radius);
+    b.pos={safe.x,safe.y,safe.z};
 }
 void RoadBattle::move(Body& b,float yaw,float amount){
     amount*=1.f+b.moveBonus*.01f;
@@ -402,6 +451,52 @@ void RoadBattle::move(Body& b,float yaw,float amount){
         const float speed=std::clamp(dist(before,b.pos)/b.stride,0.f,2.f);
         if(anim_.motionSpeed(b.node)!=speed)anim_.setMotionSpeed(double(tick_),b.node,speed);
     }
+}
+// Reuse the type-501 avoidance query for AI travel. Its destination is
+// the end of the intended path, not the next footstep; a one-step ray
+// never sees another battler before collision resolution stops the actor.
+bool RoadBattle::navigate(Body& b,float heading,float distance,float amount){
+    scene::CombatSteeringRequest request;
+    request.self=scene::CombatTargetId(&b-bodies_.data());
+    request.ignoredTarget=scene::CombatTargetId(b.target);
+    request.selfPosition={b.pos[0],b.pos[1],b.pos[2]};
+    request.selfForward={std::sin(b.yaw),0,std::cos(b.yaw)};
+    request.targetPoint={b.pos[0]+distance*std::sin(heading),b.pos[1],b.pos[2]+distance*std::cos(heading)};
+    request.geometryRadius=b.info.radius;
+    request.flags=3; // actor and landscape avoidance
+    std::vector<scene::CombatTargetFighter> roster;
+    roster.reserve(bodies_.size());
+    for(size_t i=0;i<bodies_.size();++i){
+        const auto& other=bodies_[i];
+        if(&other!=&b&&i!=b.target&&(!other.live.hp||other.fade||other.orders.hiding))continue;
+        auto& entry=roster.emplace_back();
+        entry.id=scene::CombatTargetId(i);
+        entry.actor=uint16_t(other.info.actor);
+        entry.instance=uint16_t(other.info.instance);
+        entry.orderFlags=i<allies_?0:1;
+        entry.position=scene::CombatTargetPosition{other.pos[0],other.pos[1],other.pos[2]};
+        if(other.info.radius>0)entry.geometryRadius=other.info.radius;
+    }
+    const auto path=scene::combatSteerApproach(request,roster,*walls_);
+    const auto dir=path.direction;
+    b.yaw=path.contactFlags&&std::hypot(dir.x,dir.z)>.001f?std::atan2(dir.x,dir.z):heading;
+    const auto from=b.pos;
+    move(b,b.yaw,amount);
+    if(amount>.01f&&dist(from,b.pos)<.01f){
+        // Exact centre-line alignment can cancel the lateral projection.
+        // Try a clear side only after the actual collision solver denied
+        // travel. Never inject a displacement, change RNG or ignore a wall.
+        const auto first=(request.self&1)?1.f:-1.f;
+        for(float side:{first,-first}){
+            const auto turn=heading+side*std::numbers::pi_v<float>*.5f;
+            const float dx=std::sin(turn),dz=std::cos(turn);
+            if(walls_->crossings(request.selfPosition,{from[0]+100*dx,from[1],from[2]+100*dz}).count)continue;
+            move(b,turn,amount);
+            if(dist(from,b.pos)>.01f){b.yaw=turn;break;}
+        }
+        return true;
+    }
+    return path.contactFlags!=0;
 }
 void RoadBattle::reinforce(const RoadCalls::Call& rule){
     unsigned active=0;
@@ -437,7 +532,7 @@ void RoadBattle::reinforce(const RoadCalls::Call& rule){
 }
 #include "road_summons.inl"
 #include "road_homing.inl"
-void RoadBattle::loadStrikes(std::istream& in){
+void RoadBattle::loadStrikes(std::istream& in,const std::set<std::string>& owners){
     for(const auto& [key,f]:fighters_){
         if(strikes_.contains({f.actionPage(),25}))continue;
         for(unsigned n=0;n<2;++n){
@@ -459,8 +554,10 @@ void RoadBattle::loadStrikes(std::istream& in){
         unsigned actor,id,n;
         check(bool(in>>actor>>id>>s.open>>s.close>>s.projectile>>n)&&actor>1&&actor<2000&&id>=25&&id<=255&&
               s.open<=s.close&&s.close<65536&&(!s.projectile||(s.projectile>=4000&&s.projectile<5000))&&
-              n<=32&&(!n||s.projectile),"Invalid additional strike");
-        unsigned previous=s.open;
+              n<=32&&(s.projectile||!(n%2)),"Invalid additional strike");
+        // Like the main action page, extra melee attacks carry pairs of
+        // open/close markers. A projectile carries launch times instead.
+        unsigned previous=s.projectile?s.open:s.close;
         while(n--){
             unsigned age;
             check(bool(in>>age)&&age>previous&&age<65536,"Invalid strike repeat");
@@ -475,11 +572,12 @@ void RoadBattle::loadStrikes(std::istream& in){
     }
     check(!(in>>magic),"Trailing strike data");
     for(const auto& [key,f]:fighters_)if(f.instance)if(auto* p=decisions_.hostile(f.actor)){
+        const bool active=!challenge()&&owners.contains(std::format("Actor/{}:{}",f.actor,f.instance));
         for(auto id:p->primary){
             check(strikes_.contains({f.actionPage(),id}),"Missing strike schedule");
             attacks_.technique(f.actor,id);
-            if(!challenge())check(anim_.motionDuration(std::format("combat/{}/3/{}/{}",key,f.slot,id)).has_value(),
-                                  "Missing strike motion");
+            if(active)check(anim_.motionDuration(std::format("combat/{}/3/{}/{}",key,f.slot,id)).has_value(),
+                            "Missing strike motion");
         }
     }
 }
@@ -538,7 +636,15 @@ bool RoadBattle::inflict(std::optional<size_t> from,size_t j,unsigned effect,flo
     }
     if(damageRandom_.modulo(100)<status.skill[effect]||(b.guard&&!damageRandom_.modulo(2)))return false;
     if(effect==10)return damageRandom_.modulo(100)>=status.resist[10];
-    return status.apply(effect);
+    if(!status.apply(effect))return false;
+    // The field ailment, timed HUD marker and attack impact have different
+    // owners. Only a successful new proc starts the visual controller; a
+    // carried ailment, blocked hit or reapplication cannot replay its onset.
+    if(effect==RoadConditions::Paralyze){
+        const auto joint=socket(b,"LOOK");
+        effects_.onset(4002+effect,tick_,joint==size_t(-1)?b.node:joint);
+    }
+    return true;
 }
 #include "road_theft.inl"
 bool RoadBattle::protectedTarget(size_t from,const Body& b,unsigned flags)const{
@@ -547,7 +653,7 @@ bool RoadBattle::protectedTarget(size_t from,const Body& b,unsigned flags)const{
     const bool recovering=b.info.recovery[fall.variant==50].protects(fall.stage,frame);
     return b.counter.protectedFrom(unsigned(from+1),flags,recovering);
 }
-bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
+bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter,RoadCritical* detached){
     auto& a=bodies_[i];auto& b=bodies_[j];
     if(!b.live.hp||b.fade)return false;
     const bool styled=!i&&style_.moves.contains(clip);
@@ -589,8 +695,9 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
     if(raw.missed){sound_->effect(0,17,220,64,0x10000000);return true;}
     const bool negated=context.guardMode==1&&b.conditions.bonus(0x4e)&&
         b.conditions.rolls(0x4e,damageRandom_.modulo(100));
+    const bool critical=(detached?*detached:a.critical).accept(raw.criticalCandidate);
     int damage=scene::combatPostParameterDamage(raw.damage,
-        {raw.criticalCandidate,false,negated,b.conditions.elementResistance.at(raw.element)});
+        {critical,false,negated,b.conditions.elementResistance.at(raw.element)});
     const int absorbed=context.guardMode?0:a.conditions.absorbed(damage);
     // 39bd40..39bdf4: Bad Carrier repeats the defender's existing
     // ailment on the root attacker before the attack applies any proc.
@@ -598,13 +705,17 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
     if(b.conditions.canTransmit(action.metadata[2],context.guardMode)&&
        b.conditions.rolls(0x4a,damageRandom_.modulo(100)))
         inflict(std::nullopt,i,b.conditions.current,3.f);
+    const bool forcedFall=!context.guardMode&&!resisted&&(param.flags02&9u)==1;
+    b.conditions.recoverOnContact(forcedFall,false,damageRandom_);
     if(damage>0&&!context.guardMode&&a.conditions.weaponEffect>>12==5){
         const unsigned proc=a.conditions.weaponEffect&4095;
         if(proc>=1&&proc<=9)inflict(i,j,proc,a.conditions.weaponPower);
         else if(proc==20&&inflict(i,j,10,0))damage=b.live.hp;
     }
-    // 39c030: guarded contacts bypass the technique's effect dispatcher.
-    if(authored&&!context.guardMode)for(unsigned slot=0;slot<8;slot+=2){
+    // 39c030: each active parameter owns its requests, whether it came
+    // from the compact hostile contact table or a full action program.
+    // Guarded contacts bypass the technique's effect dispatcher.
+    if(!context.guardMode)for(unsigned slot=0;slot<8;slot+=2){
         const auto effect=param.effects[slot],code=effect&4095u;
         const float power=std::bit_cast<float>(param.effects[slot+1]);
         if(code>=1&&code<=9&&damage>0)inflict(i,j,code,power);
@@ -615,6 +726,7 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
         b.live.hp=scene::combatApplyHpDamage(b.live.hp,b.live.stats.maxHp,damage,
             {false,false,b.conditions.bonus(0x49)},damageRandom_).hp;
     else b.live.hp=std::max(0,b.live.hp-std::min(9999,damage));
+    if(j>=allies_&&!b.live.hp)lastDefeated_=j;
     if(absorbed)recover(i,i,absorbed);
     if(j<partySize_){
         auto& actor=speakers_[j];actor.hp=b.live.hp;actor.participant=b.live.hp>0;
@@ -626,7 +738,7 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
     if(j<partySize_)links_.record(j,tick_,damage,context.guardMode,b.conditions.bonus(0x6d));
     counter_.record(b.reaction,context);
     playerHit_|=i==0&&j==a.target;
-    const uint8_t prior=b.fall.stage?b.fall.stage:b.swing||b.calling||b.support?4:b.stun?15:b.guard?2:b.clip==10?6:(b.clip==3||b.clip==4)?3:1;
+    const uint8_t prior=b.fall.stage?b.fall.stage:!j&&itemAction_.id?12:b.swing||b.calling||b.support?4:b.stun?15:b.guard?2:b.clip==10?6:(b.clip==3||b.clip==4)?3:1;
     if(j>=allies_&&i<allies_&&b.live.hp)b.incoming=i;
     const float incoming=angle(a.pos,b.pos);
     scene::CombatGroundImpulsePlan force{};
@@ -650,7 +762,7 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
         setRoadGuard(b.reaction,b.guard,false);
         if(b.swing||b.calling)attacks_.cancel(*sound_,unsigned(j));
         if(b.support)cancelSupport(j);
-        if(!j)command_.clear();
+        if(!j){command_.clear();itemAction_={};}
         const auto timing=scene::combatStaggerTiming(context.targetActionDc);
         b.stun=context.guardMode==2?14:timing.blend+timing.hold;
         b.swing=b.retreat=b.postWait=0;b.calling=b.decided=false;
@@ -705,9 +817,9 @@ bool RoadBattle::contact(size_t i,size_t j,unsigned clip,unsigned parameter){
         e.sourceHitStopFrames=float(param.property1a);
         contactHold_=std::max(contactHold_,unsigned(param.property1a));
     }
-    e.damage=damage;e.targetHp=b.live.hp;hud_->contact(e,j<allies_);
+    e.damage=damage;e.targetHp=b.live.hp;e.critical=critical;hud_->contact(e,j<allies_);
     auto pos=b.pos;pos[1]-=70;
-    effects_.impactAt(tick_,hits_,pos,angle(b.pos,a.pos),!context.guardMode&&raw.criticalCandidate);
+    effects_.impactAt(tick_,hits_,pos,angle(b.pos,a.pos),!context.guardMode&&critical);
     if(context.guardMode)sound_->effect(0,context.guardMode==1?67:69,112,64,0x10000000);
     else if((authored||styled)&&param.property18!=65535&&sound_->hasEffect(0,param.property18))
         sound_->effect(0,param.property18,112,64,0x10000000);
@@ -864,7 +976,7 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
         b.yaw=face;play(b,guard?8:1);return true;
     };
     auto withdraw=[&]{
-        b.yaw=face+3.14159265f;play(b,4);move(b,b.yaw,b.stride*speed);
+        play(b,4);navigate(b,face+3.14159265f,500,b.stride*speed);
         return true;
     };
     if(state.guard){--state.guard;return stand(true);}
@@ -879,11 +991,16 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
         return stand(true);
     }
     if(b.decided)return false;
-    const auto& moves=partyMoves_.profiles.at(b.info.actor);
+    // Challenge scripts choose on their own team. Never consult the ally
+    // action page, order, healing or captain state for the hostile copy.
+    const bool duel=!policy.strikes.empty();
+    const auto* moves=duel?nullptr:&partyMoves_.profiles.at(b.info.actor);
+    const auto& ordinary=duel?policy.strikes:moves->ordinary;
+    const auto& utility=duel?policy.utilities:moves->utility;
     const auto select=[&](const auto& options){return options[damageRandom_.modulo(unsigned(options.size()))];};
-    if(b.orders.order==1&&!b.conditions.has(RoadConditions::Confuse)){
+    if(!duel&&b.orders.order==1&&!b.conditions.has(RoadConditions::Confuse)){
         using Directive=PartyActions::Policy::Directive;
-        const auto pick=moves.ordered(gap,gap<800?rng_()%100:0u);
+        const auto pick=moves->ordered(gap,gap<800?rng_()%100:0u);
         if(pick.kind==Directive::Pursue)return false;
         state={};
         if(pick.kind==Directive::Guard){
@@ -892,9 +1009,9 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
             state.guard=ticks-1;
             return stand(true);
         }
-        b.selection=pick.kind==Directive::Utility?select(moves.utility):select(moves.ordinary);
+        b.selection=pick.kind==Directive::Utility?select(utility):select(ordinary);
         b.decided=true;b.combo=&policy;
-        if(pick.kind==Directive::Attack&&moves.ranged&&gap<400){
+        if(pick.kind==Directive::Attack&&moves->ranged&&gap<400){
             // State 3 breaks off when the gap exceeds 400 or its timer
             // expires, then uses the already selected strike and target.
             state.withdraw=179;state.separation=400;
@@ -902,11 +1019,11 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
         }
         return false;
     }
-    if(!state.idle&&!state.move){
+    if(!duel&&!state.idle&&!state.move){
         const auto i=size_t(&b-bodies_.data());
         if(chooseSupport(i)){advanceSupport(i);return true;}
-        if(!moves.spell.empty()&&gap>=policy.lanes.back().farGap){
-            const auto& spell=moves.moves.at(select(moves.spell));
+        if(!moves->spell.empty()&&gap>=policy.lanes.back().farGap){
+            const auto& spell=moves->moves.at(select(moves->spell));
             b.castVariant=spell.id;b.yaw=face;b.combo=nullptr;state={};
             b.support={b.target,13,partyMoves_.charge-std::min(partyMoves_.charge,b.miracleHaste),spell.clip,spell.release,spell.duration};
             if(b.support.charge)play(b,b.support.prep);
@@ -917,7 +1034,8 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
     if(gap<policy.lanes.back().farGap){
         using Pick=FieldDecisions::PartnerAction;
         const auto* selected=policy.choose(gap,rng_()%100);
-        if(selected->action==Pick::Retreat&&std::none_of(bodies_.begin(),bodies_.begin()+allies_,
+        const auto boundary=bodies_.begin()+allies_;
+        if(selected->action==Pick::Retreat&&std::none_of(duel?boundary:bodies_.begin(),duel?bodies_.end():boundary,
             [&](const Body& other){return &other!=&b&&other.live.hp>0;})){
             // A lone survivor uses the same property-11 guard check as
             // the conditional lane in this distance band.
@@ -941,7 +1059,7 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
             // Direct selector lanes address the first or last equipped
             // entry. Selector 108 instead draws from every category 0/1.
             b.selection=(!policy.idleMax&&policy.moveTicks==1)?
-                (lane.begin?moves.ordinary.back():moves.ordinary.front()):select(moves.ordinary);
+                (lane.begin?ordinary.back():ordinary.front()):select(ordinary);
             b.decided=true;b.combo=&policy;state={};
             if(lane.last){
                 state.withdraw=lane.last-1;state.separation=lane.first;
@@ -953,8 +1071,8 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
             state.afterGuard=policy.retreatGuard;
             return withdraw();
         case Pick::Utility:
-            if(moves.utility.empty())return stand(false);
-            b.selection=select(moves.utility);
+            if(utility.empty())return stand(false);
+            b.selection=select(utility);
             b.decided=true;b.combo=&policy;state={};return false;
         }
     }
@@ -968,6 +1086,7 @@ bool RoadBattle::partnerTurn(Body& b,const FieldDecisions::Link& policy,float ga
 }
 void RoadBattle::update(size_t i,const BattleInputFrame& input){
     auto& b=bodies_[i];
+    const bool backstep=!i&&backstep_.advance(input);
     if(i>=partySize_&&i<allies_&&(!b.joined||tick_==b.joined))return;
     if(const auto points=b.info.passives.recoveryPulse(damageRandom_))recover(i,i,points);
     if(!b.live.hp){
@@ -987,17 +1106,18 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
             if(state.struggle>=(state.has(RoadConditions::Bind)?60u:90u))state.apply(19);
         }
         state.advance();
-        if((state.has(RoadConditions::Blaze)||state.has(RoadConditions::Poison))&&state.elapsed%60==0){
-            const int damage=std::min(b.live.hp,std::max(1,b.live.stats.maxHp/(state.has(RoadConditions::Blaze)?20:50)));
-            b.live.hp-=damage;
+        if(const int damage=state.periodicDamage(b.info.level,b.live.stats.maxHp,damageRandom_)){
+            b.live.hp=std::max(0,b.live.hp-damage);
             if(i<partySize_){speakers_[i].hp=b.live.hp;speakers_[i].participant=b.live.hp>0;}
             if(!b.live.hp){
+                if(i>=allies_)lastDefeated_=i;
                 if(b.support)cancelSupport(i);
                 attacks_.cancel(*sound_,unsigned(i));
                 b.swing=0;b.calling=false;b.fall={};play(b,16,false);return;
             }
         }
-        if(!b.fall.stage&&((immobile&&state.current)||state.has(RoadConditions::Curse))){
+        if(!b.fall.stage&&((immobile&&state.current)||(state.has(RoadConditions::Curse)&&(i||!itemAction_.id)))){
+            if(!i)itemAction_={};
             if(b.swing||b.calling)attacks_.cancel(*sound_,unsigned(i));
             if(b.support)cancelSupport(i);
             b.decided=b.calling=false;b.swing=0;b.combo=nullptr;b.plan={};
@@ -1064,6 +1184,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         }
         --b.stun;return;
     }
+    if(!i&&itemAction_.id){advanceItem();return;}
     if(b.support){advanceSupport(i);return;}
     const auto stick=input.movement;
     const float amount=std::min(1.f,std::hypot(stick.x,stick.y));
@@ -1072,9 +1193,19 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         // Select once on the press tick. A held direction cannot steer an
         // accepted approach to a different enemy, nor does a lost target
         // make Jack chase a second opponent without another press.
-        if(!bodies_[b.target].live.hp)command_.clear();
-        if(!b.swing&&(!bodies_[b.target].live.hp||(!locked_&&!command_.pending())))
+        // target() returns the player as a sentinel while reinforcements
+        // fade in. Never keep a lock on that sentinel or a retired actor.
+        const bool stale=!b.target||!bodies_[b.target].live.hp||bodies_[b.target].fade||
+                         (b.target<allies_&&!state.has(RoadConditions::Confuse));
+        if(stale){command_.clear();locked_=false;}
+        if(!b.swing&&(stale||(!locked_&&!command_.pending())))
             b.target=target(i,yaw,amount>.2f);
+        if(backstep&&!b.swing&&b.target&&transitions_.transition(b.guard?2:(b.clip==3||b.clip==4?3:1),6)){
+            command_.clear();setRoadGuard(b.reaction,b.guard,false);
+            b.yaw=angle(b.pos,bodies_[b.target].pos);
+            play(b,10,false);
+            return;
+        }
         if(counter_.allowGuard(input.held&Cross,command_.pending(),b.reaction,b.counter))command_.clear();
         else if(b.target&&bodies_[b.target].live.hp){
             const auto age=b.age>=3?b.age-3:0;
@@ -1092,7 +1223,9 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
     const auto* boss=i>=allies_?bosses_.find(b.info.actor):nullptr;
     // 3d5d44: selector 108 draws even for a single entry.
     auto drawStrike=[&]{return profile->strike(damageRandom_.next());};
-    const auto* partner=i&&i<partySize_?decisions_.partner(b.info.actor,b.live.hp,b.live.stats.maxHp):nullptr;
+    const bool duel=challenge()&&i>=allies_;
+    const auto* partner=(i&&i<partySize_)||duel?
+        decisions_.partner(b.info.actor,b.live.hp,b.live.stats.maxHp,duel):nullptr;
     if(profile&&profile->cluster&&!b.alert){
         unsigned close=0;
         for(size_t j=i<allies_?allies_:0;j<(i<allies_?bodies_.size():allies_);++j)
@@ -1100,6 +1233,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         b.alert=close>=profile->cluster;
     }
     if(!b.swing&&!b.calling){
+        if(!b.decided)b.detourTicks=0;
         if(profile&&b.reply){
             const auto source=*b.reply;
             b.reply.reset();
@@ -1109,7 +1243,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
                 // skip a live stun, interrupt a swing or reply to a corpse.
                 b.target=source;b.decided=true;
                 b.selection=drawStrike();
-                b.cooldown=b.postWait=b.retreat=0;
+                b.cooldown=b.postWait=b.retreat=b.detourTicks=0;
             }
         }
         if(partner&&links_.active.id&&!state.has(RoadConditions::Confuse)&&linkTurn(i,*partner))return;
@@ -1127,8 +1261,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
             }
             if(order.order==5&&b.target!=i){
                 setRoadGuard(b.reaction,b.guard,false);
-                b.yaw=angle(bodies_[b.target].pos,b.pos);
-                play(b,4);move(b,b.yaw,b.stride);return;
+                play(b,4);navigate(b,angle(bodies_[b.target].pos,b.pos),500,b.stride);return;
             }
             if(order.order==1||order.order==4){
                 if(!bodies_[order.on].live.hp){
@@ -1180,7 +1313,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
             switch(pick.action){
             case Act::Guard:b.yaw=face;play(b,pick.clip);return;
             case Act::Idle:play(b,1);return;
-            case Act::Pursue:b.yaw=face;play(b,4);move(b,face,pace(1));return;
+            case Act::Pursue:play(b,4);navigate(b,face,gap,pace(1));return;
             case Act::Attack:b.decided=true;b.selection=pick.clip;b.postWait=0;break;
             }
         }
@@ -1191,8 +1324,8 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
             b.decided=true;b.postWait=wait(post);
         };
         auto backAway=[&]{
-            --b.plan.withdraw;b.yaw=face+3.14159265f;
-            play(b,4);move(b,b.yaw,pace(1));
+            --b.plan.withdraw;
+            play(b,4);navigate(b,face+3.14159265f,float(b.plan.separation),pace(1));
         };
         auto defend=[&]{
             --b.plan.guard;b.yaw=face;
@@ -1224,7 +1357,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         if(profile&&!b.decided){
             if(b.retreat){
                 if(separation<=profile->retreat&&--b.retreat){
-                    b.yaw=face+3.14159265f;play(b,4);move(b,b.yaw,pace(1));return;
+                    play(b,4);navigate(b,face+3.14159265f,float(profile->retreat),pace(1));return;
                 }
                 b.retreat=0;b.cooldown=profile->retreatGuard;
             }
@@ -1281,17 +1414,38 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         // A free pursuit step belongs to the decision graph, not to
         // the first equipped attack. Clive can shoot farther than his
         // decision range and would otherwise wait forever outside it.
-        const auto* chosen=partner?partyMoves_.find(b.info.actor,wanted):nullptr;
+        const auto* chosen=partner?partyMoves_.find(b.info.actionPage(),wanted):nullptr;
+        // Type 501 attack travel uses the same receiver projection as
+        // the reach test. A second actor behind that contact point but
+        // in front of the target's origin must not trigger a detour.
+        auto receiver=enemy.pos;
         const auto range=!attack?std::optional<bool>(false):(rear||(chosen&&chosen->kind==3))?std::optional<bool>(true):
-            geometry_.inRange(posed_,b.info.key(),enemy.info.key(),wanted);
+            geometry_.inRange(posed_,b.info.key(),enemy.info.key(),wanted,&receiver);
         const float reach=i&&strike(b,wanted).projectile?680.f:107.f;
         if(b.calling){
             // This action has neither a melee strike nor a projectile.
         }else if((i||attack)&&!range.value_or(gap<=reach)){
-            b.yaw=face;
             // Finish slightly inside range; rounding the last world-space
             // step to zero just outside reach must not stall the attack.
-            play(b,4);move(b,face,std::min(range?gap:gap-reach+1.f,pace(1)));
+            play(b,4);
+            const float step=std::min(range?gap:gap-reach+1.f,pace(1));
+            if(i){
+                const auto surface=attack&&range.has_value()?dist(b.pos,receiver):0.f;
+                const bool detour=surface>.01f?
+                    navigate(b,angle(b.pos,receiver),surface,std::min(step,surface)):
+                    navigate(b,face,gap,step);
+                b.detourTicks=attack&&detour?b.detourTicks+1:0;
+                // Non-player attack approaches cancel on sustained detour.
+                // Resume the decision graph, never launch through a crowd.
+                if(b.detourTicks>=180){
+                    b.decided=false;b.combo=nullptr;b.plan={};b.postWait=b.returnClip=b.detourTicks=0;
+                    play(b,1);return;
+                }
+                if(detour)return;
+            }else{
+                b.yaw=face;
+                move(b,face,step);
+            }
             const float after=dist(b.pos,enemy.pos);
             // Another combatant may occupy the ideal approach position.
             // Use the actual contact envelope when no closer step is possible.
@@ -1397,13 +1551,13 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
                 root={pose[12],pose[13],pose[14]};break;
             }
         }
-        auto flight=geometry_.launch(b.info.key(),clip,root,heading,enemy.pos);
+        auto flight=geometry_.launch(b.info.key(),clip,root,heading,enemy.pos,b.age-3);
         check(flight.active,"Missing attack flight");
         if(cue){
             if(flight.rule.kind==1||flight.rule.kind==5)flight.elevation=cue->pitch;
             else if(flight.rule.kind==2)flight.floor+=b.pos[1]-root[1];
         }
-        const auto visual=effects_.cast(moveData.projectile,tick_,flight.position,heading,true,b.info.actor);
+        const auto visual=effects_.cast(moveData.projectile,tick_,flight.position,heading,true,b.info.actor,flight.roll);
         const auto parameter=cue?program->payloadAtLaunch(*cue,b.magicTier,flight.burstActor!=0):
             styled?styled->parameter:0u;
         shots_.push_back({i,b.target,flight.position,clip,visual,heading,flight,{},parameter});
@@ -1430,18 +1584,27 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
         const auto& repeat=moveData.repeats;
         if(ranged&&b.age>=3&&std::binary_search(repeat.begin(),repeat.end(),b.age-3))
             launch();
+        if(!ranged&&b.age>=end+3)for(size_t j=0;j+1<repeat.size();j+=2){
+            const auto open=repeat[j]+3,close=repeat[j+1]+3;
+            if(b.age==open)b.contacted.clear();
+            if(b.age>=open&&b.age<close)melee(i,clip);
+            if(b.age<close)return;
+        }
         if(end>start&&b.age>=start+3&&b.age<end+3){
             if(ranged){
                 if(!b.hit){launch();b.hit=true;}
             }else melee(i,clip);
         }
     }
-    const bool link=b.combo&&program&&program->next&&b.age==program->branch+3&&enemy.live.hp&&
+    const bool residentChain=duel&&b.combo&&b.combo->next&&clip==b.combo->opener;
+    const unsigned continuation=residentChain?b.combo->next:program?program->next:0u;
+    const unsigned at=residentChain?b.combo->branch:program?program->branch:0u;
+    const bool link=b.combo&&continuation&&b.age==at+3&&enemy.live.hp&&
         b.combo->follow(b.landed,rng_()%100);
     if(link||b.grabNext){
         attacks_.cancel(*sound_,unsigned(i));
         ++b.swing;b.age=0;b.hit=b.landed=false;b.yaw=angle(b.pos,enemy.pos);
-        b.contacted.clear();play(b,b.grabNext?b.grabNext:program->next,false);b.grabNext=0;
+        b.contacted.clear();play(b,b.grabNext?b.grabNext:continuation,false);b.grabNext=0;
         return;
     }
     const auto branch=!i?style_.branchAfter(playerStep_):0u;
@@ -1458,7 +1621,7 @@ void RoadBattle::update(size_t i,const BattleInputFrame& input){
     // Wait for the motion, not the projectile: its travel is independent.
     // Source field decisions wait for action completion before starting the
     // selected timer. Do not add a second generic recovery to the motion.
-    const bool authored=profile||boss||b.combo;
+    const bool authored=profile||boss||b.combo||(!ranged&&!moveData.repeats.empty());
     if((!i||ranged||authored)&&!anim_.motionComplete(b.node,double(tick_)))return;
     if(b.age>=((!i||authored)?end+3:end+12)&&(i||b.swing!=1||b.age>=branch+3)){
         attacks_.cancel(*sound_,unsigned(i));
@@ -1475,6 +1638,21 @@ bool RoadBattle::advanceShot(Shot& shot){
     auto& f=shot.flight;
     geometry_.advance(f);
     shot.position=f.position;shot.yaw=f.yaw;
+    if(shot.item){
+        // Unlike a homing spell this travels along the launch heading.
+        // Resistance can reject an effect but does not let the bag continue.
+        bool hit=false;
+        for(size_t j=allies_;!f.expired&&j<bodies_.size();++j){
+            const auto& b=bodies_[j];
+            if(!b.live.hp||b.fade||protectedTarget(shot.from,b,0)||
+               !geometry_.overlap(collisionFrame(),f,b.info.key()))continue;
+            inflict(shot.from,j,medicine_.effect(shot.item),medicine_.power(shot.item));
+            hit=true;break;
+        }
+        for(unsigned k=0;k<3;++k)shot.position[k]+=shot.visualOffset[k];
+        effects_.track(shot.visual,tick_,shot.position,f.yaw,hit||f.expired,true);
+        return hit||f.expired;
+    }
     const auto [first,last]=contactRange(shot.from,shot.clip);
     const auto selectedOnly=geometry_.targetMode(bodies_[shot.from].info.key(),shot.clip)==0;
     const auto overlaps=[&](size_t j){
@@ -1486,7 +1664,7 @@ bool RoadBattle::advanceShot(Shot& shot){
         bool hit=false;
         for(size_t j=first;j<last&&!hit;++j){
             if((selectedOnly&&j!=shot.to)||!overlaps(j))continue;
-            hit=f.burstActor||contact(shot.from,j,shot.clip,shot.parameter);
+            hit=f.burstActor||contact(shot.from,j,shot.clip,shot.parameter,&shot.critical);
         }
         const float release=!hit&&f.expired&&!shot.from&&style_.moves.contains(shot.clip)?
                             style_.moves.at(shot.clip).releaseLimit:0.f;
@@ -1499,7 +1677,7 @@ bool RoadBattle::advanceShot(Shot& shot){
     }
     if(f.expired)return true;
     for(size_t j=first;j<last;++j)
-        if(overlaps(j)&&contact(shot.from,j,shot.clip,shot.parameter))shot.touched.insert(j);
+        if(overlaps(j)&&contact(shot.from,j,shot.clip,shot.parameter,&shot.critical))shot.touched.insert(j);
     return false;
 }
 void RoadBattle::finish(bool win){
@@ -1533,12 +1711,30 @@ void RoadBattle::finish(bool win){
         winEvent_.choose(rng_()%100);
         sound_->prepare(1,winEvent_.music,winEvent_.volume);sound_->start(1);
         resultsAt_=end_+winEvent_.lead+winEvent_.hold+winEvent_.blur;
+        auto grant=[&](unsigned id,unsigned quantity){
+            auto& count=save_.progress.inventory[id];
+            const unsigned added=std::min(quantity,bagCatalog_.space(save_,loadout_,id));
+            drops_.insert(drops_.end(),added,id);
+            count+=added;
+        };
         for(size_t i=allies_;i<bodies_.size();++i){
             const auto& enemy=bodies_[i].info;xp_+=enemy.xp;coins_+=enemy.coins;
-            if(enemy.item&&!bodies_[i].theft.depleted&&rng_()%100<partyEffects_.dropChance(enemy.drop)){
-                auto& count=save_.progress.inventory[enemy.item];
-                if(count<99)drops_.insert(drops_.end(),std::min(enemy.qty,99u-count),enemy.item);
-                count=std::min(99u,count+enemy.qty);
+            if(enemy.actor<=304){
+                theft_.awardGrowth(enemy.actor,medicine_,save_.progress,grant);
+            }else if(enemy.item&&!bodies_[i].theft.depleted&&rng_()%100<partyEffects_.dropChance(enemy.drop)){
+                grant(enemy.item,enemy.qty);
+            }
+        }
+        if(lastDefeated_){
+            const auto& target=bodies_.at(*lastDefeated_);
+            if(target.theft.personal&&!target.theft.depleted){
+                unsigned luck=0;
+                for(size_t i=0;i<partySize_;++i)luck+=medicine_.personalLuck(save_,bodies_[i].info.actor);
+                const auto roll=damageRandom_.modulo(100);
+                const auto resistance=damageRandom_.modulo(250);
+                if(RoadTheft::normalDrop(luck/unsigned(partySize_),unsigned(std::max(0,target.info.luck))/8,
+                                         partyEffects_.items,roll,resistance))
+                    grant(target.theft.personal,1);
             }
         }
         coins_=partyEffects_.dagols(coins_);
@@ -1548,7 +1744,8 @@ void RoadBattle::finish(bool win){
         auto opening=partyRows();
         opening.front().adjustment=gear_.accessoryAdjustment(loadout_);
         for(auto& row:opening){
-            const auto conditional=conditions_.at(row.actor).attributeBonus(save_.progress.clock[1]);
+            const auto conditional=conditions_.at(row.actor).trained(save_.progress.counters,row.actor)
+                .statChange(save_.progress.clock[1]);
             for(unsigned n=0;n<4;++n)
                 row.adjustment[n]+=int(save_.progress.boost(row.actor,n))+conditional[n];
         }
@@ -1556,9 +1753,18 @@ void RoadBattle::finish(bool win){
             auto& b=bodies_[i];
             auto& earned=save_.progress.counters[PartyGrowth::key(b.info.actor)];
             earned=opening[i].afterAward(xp_,i==0);
+            const auto& source=conditions_.at(b.info.actor);
+            const auto skill=source.reflect(save_.progress.counters,b.info.actor,b.live.hp>0,i==0,b.usedLink);
+            // Skill HP is independent of the level curve; a rank-up alone
+            // changes the cap without restoring lost HP.
+            b.info.maxHp+=skill.delta(0x6c)-b.conditions.delta(0x6c);
             const auto gains=growth_->at(b.info.actor,earned);
             b.live.stats.maxHp=int(std::min(9999u,b.info.maxHp+gains.hp));
-            if(gains.level>b.info.level)b.live.hp=b.live.stats.maxHp;
+            if(gains.level>b.info.level&&b.live.hp){
+                b.live.hp=b.live.stats.maxHp;
+                b.conditions.apply(19);
+                save_.progress.setAilment(b.info.actor,0);
+            }
             save_.campaign.actors[b.info.actor]={std::max(1,b.live.hp),b.live.stats.maxHp,b.live.volty.meter};
         }
         status_->begin(opening,coins_,xp_);
@@ -1600,7 +1806,7 @@ FieldSave RoadBattle::snapshot()const{
     return s;
 }
 FieldSave RoadBattle::beginMenu(){
-    command_.clear();input_.reset();mouse_={};
+    command_.clear();backstep_={};input_.reset();mouse_={};
     return snapshot();
 }
 void RoadBattle::menuSound(unsigned cue){
@@ -1629,7 +1835,9 @@ bool RoadBattle::selectOpponent(unsigned id){
 void RoadBattle::inspect(size_t index){
     const auto& b=bodies_.at(index);
     const auto& f=b.info;
-    bag_.report=true;bag_.heading=f.name;bag_.targets.clear();bag_.first=bag_.target=bag_.age=0;
+    // Delivery can arrive after the hostile picker has been destroyed.
+    // The report rows are labels, never actor IDs for the ally selector.
+    bag_.hostile=true;bag_.report=true;bag_.heading=f.name;bag_.targets.clear();bag_.first=bag_.target=bag_.age=0;
     auto line=[&](std::string label){bag_.targets.push_back({0,0,true,std::move(label)});};
     line(std::format("Level  {}",f.level));
     line(std::format("HP  {} / {}",b.live.hp,b.live.stats.maxHp));
@@ -1641,8 +1849,73 @@ void RoadBattle::inspect(size_t index){
     line(std::format("Dagol  {}",f.coins));
 }
 bool RoadBattle::heal(unsigned id,unsigned actor){
-    if(entering()||ended()||done_||!bodies_.front().live.hp)return false;
+    if(!canUseItem())return false;
     if(medicine_.opponent(id))return selectOpponent(id);
+    return startItem(id,actor);
+}
+bool RoadBattle::discard(const BagRemoval& request){
+    return menuAvailable()&&request.apply(save_);
+}
+bool RoadBattle::canUseItem()const{
+    if(entering()||ended()||done_||contactHold_||orders_.sequence||itemAction_.id||command_.pending())return false;
+    const auto& p=bodies_.front();
+    if(!p.live.hp||p.swing||p.guard||p.fall.stage||p.stun||p.calling||p.support)return false;
+    switch(p.conditions.current){
+        case RoadConditions::Confuse:case RoadConditions::Freeze:case RoadConditions::Petrify:
+        case RoadConditions::Bind:case 10:return false;
+    }
+    return (p.clip==1||p.clip==3||p.clip==4)&&transitions_.transition(p.clip==1?1:3,12);
+}
+bool RoadBattle::startItem(unsigned id,unsigned target){
+    if(!canUseItem()||!medicine_.quantity(save_,id,true))return false;
+    const bool hostile=medicine_.opponent(id);
+    if(hostile){
+        if(target<allies_||target>=bodies_.size()||!bodies_[target].live.hp||bodies_[target].fade)return false;
+    }else if(medicine_.escape(id)){
+        if(!escapable_||target!=1)return false;
+    }else if(!medicine_.eligible(snapshot(),id,target,true))return false;
+    const bool thrown=hostile&&!medicine_.analysis(id);
+    itemAction_={id,target,thrown?65u:15u,thrown};
+    input_.reset();backstep_={};command_.clear();
+    return true;
+}
+void RoadBattle::advanceItem(){
+    auto& use=itemAction_;
+    auto& p=bodies_.front();
+    if(use.turning){
+        p.yaw=angle(p.pos,bodies_.at(use.target).pos);
+        use.turning=false;return;
+    }
+    if(!use.started){
+        play(p,use.clip,false);
+        if(p.clip!=use.clip){use={};return;}
+        use.started=true;use.motion=anim_.motionGeneration(p.node);return;
+    }
+    if(use.motion!=anim_.motionGeneration(p.node)||p.clip!=use.clip){use={};return;}
+    // Resident task 8/9 owns the debit. The marker follows the animation,
+    // so holds and discarded pre-release actions cannot spend inventory.
+    if(!use.released&&anim_.animationTime(p.node,double(tick_))>=(use.clip==65?28.f:1.f)){
+        use.released=true;
+        if(use.clip==65){
+            if(medicine_.debitBattle(save_,use.id)){
+                auto flight=geometry_.launch(p.info.key(),use.clip,p.pos,p.yaw);
+                // The shared 4020 renderer already includes its default
+                // placement. Shift the visual by the item's authored delta.
+                const auto& o=flight.rule.offset;
+                const float s=std::sin(p.yaw),c=std::cos(p.yaw);
+                const Point delta={o[0]*c+o[2]*s,o[1]+100.f,o[2]*c-o[0]*s};
+                auto visual=p.pos;
+                for(unsigned k=0;k<3;++k)visual[k]+=delta[k];
+                const auto handle=effects_.cast(flight.rule.projectile,tick_,visual,p.yaw,true);
+                shots_.push_back({0,use.target,p.pos,use.clip,handle,p.yaw,flight,{},0,{},use.id,delta});
+            }
+        }else if(medicine_.analysis(use.id)||medicine_.homing(use.id)){
+            if(!launchMedicine(use.id,use.target))menuSound(2);
+        }else if(!applyMedicine(use.id,use.target))menuSound(2);
+    }
+    if(anim_.motionComplete(p.node,double(tick_))){use={};play(p,1);}
+}
+bool RoadBattle::applyMedicine(unsigned id,unsigned actor,bool delivered){
     if(medicine_.escape(id)){
         if(!escapable_||actor!=1||!medicine_.debitBattle(save_,id))return false;
         unsigned highest=0;
@@ -1660,7 +1933,7 @@ bool RoadBattle::heal(unsigned id,unsigned actor){
         return true;
     }
     auto s=snapshot();
-    if(!medicine_.use(s,id,actor,true))return false;
+    if(delivered?!medicine_.receiveMedicine(s,id,actor):!medicine_.use(s,id,actor,true))return false;
     // Solo formations temporarily bench the field companions. The active
     // target list must never dismiss them from the persistent party.
     s.companions=save_.companions;
@@ -1745,12 +2018,9 @@ void RoadBattle::quickStep(uint32_t pressed){
     const auto id=bag_.stacks[bag_.item].id;
     if(medicine_.opponent(id)){
         if(!bag_.choosing()){if(!selectOpponent(id))menuSound(2);return;}
-        if(choice.id<allies_||choice.id>=bodies_.size()||!bodies_[choice.id].live.hp||
-            bodies_[choice.id].fade||!medicine_.debitBattle(save_,id)){menuSound(2);return;}
+        if(!startItem(id,choice.id)){menuSound(2);return;}
         lastItem_=id;
-        if(medicine_.analysis(id)){inspect(choice.id);menuSound(1);return;}
-        const auto applied=inflict(0,choice.id,medicine_.effect(id),medicine_.power(id));
-        menuSound(applied?94:2);close();return;
+        close();return;
     }
     if(bag_.choosing()){
         if(!heal(id,choice.id)){menuSound(2);return;}
@@ -1775,7 +2045,7 @@ void RoadBattle::step(const BattleInputFrame& input){
     if(orders_.page||(menuAvailable()&&(input.pressed&L2))){
         orderStep(input.pressed);mouse_={};return;
     }
-    if(itemsOpen()||(menuAvailable()&&(input.pressed&L1))){
+    if(itemsOpen()||(menuAvailable()&&canUseItem()&&(input.pressed&L1))){
         quickStep(input.pressed);mouse_={};return;
     }
     ++hudClock_;++tick_;anim_.advanceMotions(tick_);
@@ -1829,7 +2099,8 @@ void RoadBattle::step(const BattleInputFrame& input){
         }
         collision_.reset();
         for(size_t i=1;i<partySize_;++i)applyOrder(i);
-        for(size_t i=0;i<participants;++i)update(i,input);
+        for(size_t i=0;i<participants&&!done_;++i)update(i,input);
+        if(done_)return;
         auto& p=bodies_[0];
         if((locked_||command_.pending())&&p.target)
             orbit_+=std::clamp(diff(orbit_,angle(p.pos,bodies_[p.target].pos)),-.057f,.057f);
@@ -1869,7 +2140,7 @@ void RoadBattle::step(const BattleInputFrame& input){
                         target.info.hurtCenter[1]*anchor[4+k]+target.info.hurtCenter[2]*anchor[8+k];
                     if(!test(center,target.info.radius))continue;
                 }
-                if(contact(cast.from,j,cast.clip,cast.parameter))cast.touched|=1u<<j;
+                if(contact(cast.from,j,cast.clip,cast.parameter,&cast.critical))cast.touched|=1u<<j;
             }
             return false;
         });
@@ -1905,7 +2176,7 @@ void RoadBattle::advance(double seconds,const GamepadFrame& pad,uint32_t held,ui
         mouse_.steps+=mouse.steps;mouse_.back|=mouse.back;
     }
     input_.sample(pad,held,pressed,enabled);
-    if(!enabled)command_.clear();
+    if(!enabled){command_.clear();backstep_={};}
     if(entering()){
         entryTick_+=elapsed;
         if(entryTick_<scene::CombatEntry::nominalClose){
@@ -1987,6 +2258,8 @@ std::vector<RoadResultRow> RoadBattle::partyRows()const{
     for(size_t i=0;i<partySize_;++i){
         const auto& b=bodies_[i];auto actor=b.info.actor;
         party.push_back({actor,b.live.hp,b.live.stats.maxHp,save_.progress.counters.at(PartyGrowth::key(actor))});
+        party.back().ailment=b.live.hp&&!(end_&&b.cleanses)?b.conditions.current:0;
+        party.back().ailmentAge=b.conditions.elapsed;
     }
     return party;
 }

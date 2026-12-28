@@ -2,6 +2,7 @@
 #include "renderer.h"
 #include <span>
 #include <functional>
+#include <stdexcept>
 #include <string_view>
 
 namespace radiata::gpu {
@@ -17,6 +18,14 @@ public:
     explicit TextureAssets(const std::filesystem::path &catalog,const Resolver& resolve={},Storage storage=Storage::Retained);
     TextureHandle match(const Image &image) const;
     TextureHandle find(std::string_view assetId) const;
+    // A scene may share an already-loaded UI atlas without pinning its
+    // entire streamed catalog or creating another on-disk asset.
+    void bindShared(std::string id,TextureHandle handle){
+        if(id.empty()||!handle||count_>=4096||find(id))
+            throw std::runtime_error("Invalid shared scene texture: "+id);
+        assets.push_back({std::move(id),std::move(handle)});
+        ++count_;
+    }
     void append(TextureAssets part);
     const std::vector<Asset> &entries() const;
     size_t size()const{return count_;} // Metadata-only; does not pin CPU pixels.

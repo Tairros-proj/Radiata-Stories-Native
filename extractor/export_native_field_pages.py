@@ -144,6 +144,10 @@ def repeat_catalog(routes=None):
         cue = row[0]
         require(row[3:8]==[0,1,0,cue,0], 'Unexpected greeting')
         talk = [0x10000+96,3,0,9602,0,1,9614,0,2,9615,0,3600,1] if cue==9602 else [*row[3:8],0,0]
+        if cue==30402:
+            # Property 29 bit 1 is persistent across shifts and map changes.
+            # The introduction ends the task; only its repeat opens the shop.
+            talk = [0x20000+304,2,0,30408,0,1,30402,0,0,0]
         result.append(' '.join(map(str,[*row[:3],*talk,*row[8:],0,0])))
     result.extend(' '.join(map(str,row)) for row in scheduled.values())
     result.extend(f'{m} {t} {cue}' for (m,t),cue in sorted(gates.items()))

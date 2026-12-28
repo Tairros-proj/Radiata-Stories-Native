@@ -16,8 +16,11 @@
 #include "combat_player.h"
 #include "training_player.h"
 #include "road_battle.h"
+#include "combat_entry.h"
+#include <future>
 #include "debug_menu.h"
 #include "release_check.h"
+#include "progressive_install.h"
 #include "combat_lifecycle.h"
 #include "gamepad_sdl.h"
 #include "gamepad_routing.h"
@@ -30,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -173,20 +177,24 @@ struct Catalog {
             const std::filesystem::path relative(name);if(relative.is_absolute()||relative.empty())throw std::runtime_error("Invalid native media path");
             for(const auto& part:relative)if(part=="..")throw std::runtime_error("Native media escapes package");
             auto& map=type=="music"?music:type=="effect"?effects:movies;if(type!="music"&&type!="movie"&&type!="effect")throw std::runtime_error("Unknown media catalog kind");
-            if(!map.emplace(id,(type=="movie"?assets.resolveMovie(relative):assets.resolve(relative)).path).second)throw std::runtime_error("Duplicate native media identifier");
+            // Movies can be installed after the title. Resolve the logical
+            // name (including Custom variants) only at the movie boundary.
+            if(!map.emplace(id,type=="movie"?relative:assets.resolve(relative).path).second)throw std::runtime_error("Duplicate native media identifier");
         }
         if(!in.eof()||music.empty()||movies.empty())throw std::runtime_error("Incomplete native media catalog");
     }
 };
 struct Services final : frontend::Playback {
     frontend::AudioDevice& device;gpu::DirectPresenter& display;Catalog catalog;
+    const frontend::AssetProfiles& profiles;
+    std::function<void(uint32_t)> beforeMovie;
     std::map<uint32_t,std::shared_ptr<frontend::WaveClip>> clips;
     std::vector<std::shared_ptr<const frontend::WaveClip>> effects;
     std::map<uint32_t,size_t> effectIndex;
     std::shared_ptr<frontend::AudioMixer> mixer;
     std::shared_ptr<frontend::ClipVoice> music;std::unique_ptr<frontend::Movie> movie;
     uint32_t prepared=0,current=0;uint64_t starts=0,completions=0,cancellations=0,musicStarts=0,effectRequests=0;
-    Services(frontend::AudioDevice& d,gpu::DirectPresenter& p,const frontend::AssetProfiles& assets):device(d),display(p),catalog(assets){
+    Services(frontend::AudioDevice& d,gpu::DirectPresenter& p,const frontend::AssetProfiles& assets):device(d),display(p),catalog(assets),profiles(assets){
         for(const auto& [id,path]:catalog.music){auto clip=frontend::WaveClip::load(path);
             if(!clip->looping)throw std::runtime_error("Music requires its authored loop");clips.emplace(id,std::move(clip));}
         for(const auto& [id,path]:catalog.effects){auto clip=frontend::WaveClip::load(path);
@@ -206,7 +214,9 @@ struct Services final : frontend::Playback {
     bool musicBusy()const override{return music&&music->playing();}
     void startMovie(uint32_t id)override{
         if(movie||musicBusy())throw std::runtime_error("Movie requested before exclusive audio ownership");
-        movie=std::make_unique<frontend::Movie>(catalog.movies.at(id),device,display);++starts;std::cout<<"movie_start id="<<id<<" cycle="<<starts<<'\n';
+        const auto& logical=catalog.movies.at(id);
+        if(beforeMovie)beforeMovie(id);
+        movie=std::make_unique<frontend::Movie>(profiles.resolveMovie(logical).path,device,display);++starts;std::cout<<"movie_start id="<<id<<" cycle="<<starts<<'\n';
     }
     bool movieBusy()const override{return movie!=nullptr;}
     void soundEffect(std::span<const int32_t> args)override{
@@ -237,6 +247,7 @@ void capture(gpu::DirectPresenter& display,const std::filesystem::path& director
 }
 int wmain(int argc,wchar_t** argv){
     std::filesystem::path routeFile;
+    std::wstring installToken;
     bool explicitSize=false;
     bool hidden=false,mute=false;double duration=0;uint32_t clientWidth=640,clientHeight=448;std::filesystem::path root,logPath,captures;std::string test;std::optional<frontend::AssetProfile> requestedProfile;
     std::ofstream log;auto* oldOut=std::cout.rdbuf();auto* oldError=std::cerr.rdbuf();int result=0;
@@ -244,6 +255,11 @@ int wmain(int argc,wchar_t** argv){
         wchar_t path[32768];const auto length=GetModuleFileNameW(nullptr,path,32768);if(!length||length>=32768)throw std::runtime_error("Cannot locate executable");root=std::filesystem::path(path).parent_path().parent_path();
         for(int i=1;i<argc;++i){std::wstring option=argv[i];auto next=[&](){if(++i==argc)throw std::runtime_error("Missing option value");return argv[i];};
             if(option==L"--root")root=next();else if(option==L"--log")logPath=next();else if(option==L"--capture")captures=next();
+            else if(option==L"--progressive"){
+                if(!installToken.empty())throw std::invalid_argument("Duplicate setup session");
+                installToken=next();
+                if(installToken.empty())throw std::invalid_argument("Empty setup session");
+            }
             else if(option==L"--seconds")duration=std::stod(next());else if(option==L"--hidden")hidden=true;else if(option==L"--mute")mute=true;
             else if(option==L"--client-size"){const std::wstring value=next();const auto split=value.find(L'x');size_t usedWidth=0,usedHeight=0;
                 if(split==std::wstring::npos)throw std::runtime_error("Client size must be WIDTHxHEIGHT");
@@ -311,6 +327,25 @@ int wmain(int argc,wchar_t** argv){
                 throw std::runtime_error("Default window does not fit or is off center");
         }
         frontend::ReleaseCheck updates;
+        frontend::ProgressiveInstall install(root,installToken);
+        if(install.active()){
+            // Normally the launcher has already waited for boot. Also
+            // tolerate a short publication race when invoked directly.
+            const auto requested=Clock::now();
+            if(install.wait("boot",[&](unsigned percent){
+                MSG message;
+                while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+                    if(message.message==WM_QUIT)throw ClosedDuringLoad{};
+                    TranslateMessage(&message);DispatchMessageW(&message);
+                }
+                if(duration&&std::chrono::duration<double>(Clock::now()-requested).count()>=duration)
+                    throw ClosedDuringLoad{};
+                window.sample();
+                window.input.pressed=window.input.orbitPressed=0;
+                const auto title=L"Radiata Stories - Preparing game data "+std::to_wstring(percent)+L"%";
+                SetWindowTextW(window.handle,title.c_str());
+            }))SetWindowTextW(window.handle,L"Radiata Stories");
+        }
         std::cout<<"build="<<frontend::ReleaseCheck::current<<'\n';
         auto preferences=test.empty()?frontend::GameSettings::load(root/"settings.txt"):frontend::GameSettings{};
         if(requestedProfile)preferences.set("textures",*requestedProfile==frontend::AssetProfile::Custom);
@@ -323,7 +358,8 @@ int wmain(int argc,wchar_t** argv){
         bool reloadTextures=false;
         frontend::AssetProfiles assets(root,selected);
         const auto storyRoutes=frontend::StoryRoutes::optional(assets);
-        const auto combatCatalog=frontend::CombatResources::optional(assets);
+        std::optional<frontend::CombatResources> combatCatalog;
+        if(!install.active())combatCatalog=frontend::CombatResources::optional(assets);
         std::unique_ptr<frontend::PreparedCombatResources> preparedCombat;
         std::unique_ptr<frontend::CombatArenaCollision> battleCollision;
         std::unique_ptr<frontend::CombatPlayer> battlePlayer;
@@ -341,6 +377,8 @@ int wmain(int argc,wchar_t** argv){
         std::cout<<"asset_profile selected="<<frontend::profileName(selected)<<" fallback=Original\n";
         scene::Scene scene(assets.resolve("Scenes/Intro/intro.rscene").path);scene::ScriptProgram program(assets.resolve("Scripts/Title/title.rscript").path);
         gpu::TextureAssets textures(assets.resolve("Config/textures.txt").path,[&](const auto& logical){const auto file=assets.resolve(logical);return gpu::TextureAssets::File{file.path,file.original};},gpu::TextureAssets::Storage::Streamed);
+        gpu::TextureAssets menuTextures(assets.resolve("Config/newgame-textures.txt").path,[&](const auto& logical){const auto file=assets.resolve(logical);return gpu::TextureAssets::File{file.path,file.original};},gpu::TextureAssets::Storage::Streamed);
+        frontend::addSettingsCaption(scene,frontend::BitmapFont(assets.resolve("Config/menu-font.txt").path,menuTextures),textures);
         auto mailbox=std::make_shared<gpu::PresentationMailbox>();
         scene::GpuScene renderer(scene,textures,root/"bin/Shaders/scene.hlsl",640,448,mailbox);gpu::DirectPresenter display(window.handle,mailbox);
         display.gameAspect(frontend::authoredAspect);
@@ -357,7 +395,6 @@ int wmain(int argc,wchar_t** argv){
                 <<" adapter="<<std::quoted(display.adapter())<<" profile="<<frontend::profileName(selected)<<'\n';};
         sizeIntro();
         frontend::AudioDevice device(mute);Services services(device,display,assets);std::unique_ptr<frontend::Session> session;
-        gpu::TextureAssets menuTextures(assets.resolve("Config/newgame-textures.txt").path,[&](const auto& logical){const auto file=assets.resolve(logical);return gpu::TextureAssets::File{file.path,file.original};},gpu::TextureAssets::Storage::Streamed);
         frontend::NativeMenu nativeMenu(assets.resolve("Config/newgame-menu.txt").path,preferences,root/"Mods");
         frontend::NativeMenuArtwork menuArtwork(assets.resolve("Config/menu-font.txt").path,menuTextures);
         using SaveMenu=frontend::SaveMenu;
@@ -366,10 +403,25 @@ int wmain(int argc,wchar_t** argv){
         unsigned menuStep=0;double menuAt=0,menuTick=0;
         using FieldMenu=frontend::FieldMenu;
 
-        SaveMenu files(root/(test.empty()?"saves":"diagnostic-saves"),assets.resolve("Config/dialogue-font.txt").path,menuTextures,assets);
-        gpu::TextureAssets storeTextures(assets.resolve("Config/field-store-textures.txt").path,[&](const auto& logical){const auto file=assets.resolve(logical);return gpu::TextureAssets::File{file.path,file.original};},gpu::TextureAssets::Storage::Streamed);
-        frontend::FieldStore shop(assets,storeTextures);
-        FieldMenu fieldMenu(assets,menuTextures,nativeMenu,menuArtwork,shop.itemPanel());
+        // The slot picker has its own small bundle. Shop and inventory catalogs are
+        // available with the castle, before the road and combat assets.
+        std::optional<SaveMenu> files;
+        std::optional<gpu::TextureAssets> storeTextures;
+        std::optional<frontend::FieldStore> shop;
+        std::optional<FieldMenu> fieldMenu;
+        auto active=[](const auto& menu){return menu&&menu->active();};
+        auto makeSaveMenu=[&]{
+            if(files)return;
+            files.emplace(root/(test.empty()?"saves":"diagnostic-saves"),assets.resolve("Config/dialogue-font.txt").path,menuTextures,assets);
+        };
+        auto makeFieldMenus=[&]{
+            if(fieldMenu)return;
+            makeSaveMenu();
+            storeTextures.emplace(assets.resolve("Config/field-store-textures.txt").path,[&](const auto& logical){const auto file=assets.resolve(logical);return gpu::TextureAssets::File{file.path,file.original};},gpu::TextureAssets::Storage::Streamed);
+            shop.emplace(assets,*storeTextures);
+            fieldMenu.emplace(assets,menuTextures,nativeMenu,menuArtwork,shop->itemPanel());
+        };
+        if(!install.active())makeFieldMenus();
         using Debug=frontend::DebugMenu;
         std::unique_ptr<Debug> debug;
         std::unique_ptr<frontend::RoadBattle> practice;
@@ -384,9 +436,13 @@ int wmain(int argc,wchar_t** argv){
             if(!(entry>>magic>>openingMovie>>std::quoted(openingBoundary))||magic!="RADIATA_STORY_ENTRY_V1"||!services.catalog.movies.contains(openingMovie)||(entry>>extra))throw std::runtime_error("Invalid native story entry");
             nativeMenu.open(openingBoundary);nativeMenu.open("settings");}
         device.mono(nativeMenu.settings().get("sound")==0);
-        enum class NativeFlow {None,Menu,Continue,Starting,Opening,Story,Field,Battle,Training,RoadBattle,Returning};NativeFlow flow=NativeFlow::None;
+        enum class NativeFlow {None,Menu,Continue,Opening,Story,Field,Battle,Training,RoadEntry,RoadBattle,Returning};NativeFlow flow=NativeFlow::None;
         std::unique_ptr<frontend::TrainingPlayer> training;
         std::unique_ptr<frontend::RoadBattle> roadBattle;
+        std::future<std::unique_ptr<frontend::RoadBattle>> preparingRoad;
+        Clock::time_point roadStart{};
+        uint32_t roadSeed=0;
+        bool entryCue=false;
         unsigned trainingStep=0;bool trainingDeclined=false;
         std::unique_ptr<frontend::StoryScene> story;uint64_t storyFrames=0,storyReadbacks=0,completedStoryPages=0,storyCompletions=0;uint32_t storyCaptures=0,storySkipStep=0;
         uint64_t storyTransitions=0,battleBoundaries=0,openingStoryCompletions=0,openingStoryPages=0,precombatCompletions=0,precombatPages=0;
@@ -405,6 +461,7 @@ int wmain(int argc,wchar_t** argv){
         frontend::StartupCard card(assets.resolve("Config/startup-card.txt").path);
         const auto cardTexture=textures.find(card.texture());if(!cardTexture)throw std::runtime_error("Missing startup card texture");
         frontend::ScriptMenu navigation(scene,assets.resolve("Config/title-menu.txt").path);window.input.pointer=&navigation.pointer;
+        navigation.bindSettingsCaption();
         navigation.pointer.gameAspect(frontend::authoredAspect);
         struct PointerLifetime {Input& input;~PointerLifetime(){input.pointer=nullptr;}} pointerLifetime{window.input};
         enum class PointerScreen {None,Card,Intro,Title,Movie,NativeMenu,Confirmation};PointerScreen pointerScreen=PointerScreen::None;
@@ -415,8 +472,10 @@ int wmain(int argc,wchar_t** argv){
         double sessionTick=0;uint32_t diagnostics=0;const auto camera=scene.find("RailCam02");
         auto clearBattle=[&](){device.clear();if(battlePlayer){battleFrames+=battlePlayer->statistics().frames;battleReadbacks+=battlePlayer->statistics().readbacks;}battlePlayer.reset();battleCollision.reset();battleAudio.reset();preparedCombat.reset();};
         auto reset=[&](bool menu=false,uint32_t selection=0){services.reset();story.reset();training.reset();roadBattle.reset();campaign={};clearBattle();skip.reset();skipCommitted=sceneSkipPending=false;display.overlay({});navigation.reset();flow=NativeFlow::None;display.movieAspect(0);pointerScreen=PointerScreen::None;session=std::make_unique<frontend::Session>(scene,program,services,menu,selection);sessionTick=0;movieTail=false;menuSeen=false;releasedInput=false;window.input.pressed=0;mailbox->invalidate();
-            showingCard=!menu;cardCaptured=false;card.reset();fieldMenu.highlightItem(0);
+            session->script.setFlags(413,1,1); // Title task 256: enable the third cursor stop.
+            showingCard=!menu;cardCaptured=false;card.reset();if(fieldMenu)fieldMenu->highlightItem(0);
             if(!menu){SetWindowTextW(window.handle,L"Radiata Stories");std::cout<<"startup_card source=extracted_square_enix cycle="<<restarts<<'\n';}};
+        bool titleSettings=resumeTextures;
         reset(resumeTextures);
         if(resumeTextures){nativeMenu.openSetting("textures");flow=NativeFlow::Menu;}
         if(test=="settings"){showingCard=false;flow=NativeFlow::Menu;releasedInput=true;}
@@ -438,7 +497,42 @@ int wmain(int argc,wchar_t** argv){
                 window.input.pressed=window.input.orbitPressed=0;
                 navigation.pointer.cancel();
         };
+        // A paused boundary has no advancing clocks. Never wait in the
+        // renderer, sound callback, active combat or a speculative preload.
+        auto requireGroup=[&](std::string_view group){
+            if(!install.active())return;
+            const auto start=Clock::now();
+            bool first=true;
+            if(!install.wait(group,[&](unsigned progress){
+                if(first){
+                    std::cout<<"install_wait group="<<group<<" percent="<<progress<<'\n';
+                    first=false;device.pause(true);
+                    navigation.reset();releasedInput=false;
+                }
+                pumpLoad();window.sample();
+                if(duration&&elapsedBeforeReload+std::chrono::duration<double>(Clock::now()-begin).count()>=duration)
+                    throw ClosedDuringLoad{};
+                display.overlay(menuArtwork.installation(progress));
+                display.present();
+            }))return;
+            pumpLoad();window.sample();
+            display.overlay({});device.pause(false);last=Clock::now();
+            std::cout<<"install_ready group="<<group<<" wait_ms="
+                     <<std::chrono::duration_cast<std::chrono::milliseconds>(last-start).count()<<'\n';
+        };
+        auto requireField=[&]{
+            requireGroup("field");
+            makeFieldMenus();
+        };
+        services.beforeMovie=[&](uint32_t id){requireGroup(id==openingMovie?"opening_movie":"idle_movie");};
+        auto prepareScene=[&](std::string_view component){
+            if(!component.empty()&&install.available(frontend::ProgressiveInstall::sceneGroup(component)))
+                upcoming.prepare(component,nativeMenu.settings());
+        };
         auto loadScene=[&](std::string_view component){
+            const auto group=frontend::ProgressiveInstall::sceneGroup(component);
+            requireGroup(group);
+            if(group=="castle"||group=="field")makeFieldMenus();
             const auto start=Clock::now();
             const auto next=upcoming.isReadyFor(component,nativeMenu.settings());
             auto result=upcoming.take(component,nativeMenu.settings(),campaign,pumpLoad);
@@ -451,7 +545,7 @@ int wmain(int argc,wchar_t** argv){
             if(origin)story->continueFromField(*origin);
             window.viewport(*story,display);story->advance(0);story->draw();display.selectScene();
             display.antialiasing(nativeMenu.settings().get("antialiasing")!=0);display.present();device.source(story->audio());flow=NativeFlow::Story;
-            upcoming.prepare(frontend::StoryPreload::destination(*story,storyRoutes),nativeMenu.settings());
+            prepareScene(frontend::StoryPreload::destination(*story,storyRoutes));
             releasedInput=false;showingCard=false;last=Clock::now();SetWindowTextW(window.handle,L"Radiata Stories");
             std::cout<<"story_start component="<<component<<" renderer=native_GPU actors=native audio=resident_PCM\n";};
         if(test=="reload"||testUpdate||test=="debug-menu"||testPreviews||testScroll){reset(true,1);session->advance(0,{},render);render(0);display.selectScene();}
@@ -459,6 +553,7 @@ int wmain(int argc,wchar_t** argv){
         if(test=="precombat"||test=="battle")enterStory("precombat");
         if(district||testTriangle||testSave||testGrants||test=="tour"||test=="field"||test=="trainee")enterStory("trainee");
         if(timeField||test=="debug-field"){
+            requireField();
             frontend::FieldSave state{};
             state.map=20;state.point=1;state.progress.clock={1,12,0,0,0};
             frontend::FieldStore::initialize(assets,state.progress);
@@ -476,12 +571,12 @@ int wmain(int argc,wchar_t** argv){
             if(!releasedInput||skip.active()||updatePrompt.active()||replay)return Scroll::Off;
             if(debug){
                 if(!practice)return debug->scrolling(held);
-                if(fieldMenu.active())return fieldMenu.scrolling(held);
+                if(active(fieldMenu))return fieldMenu->scrolling(held);
                 return practice->scrolling(held);
             }
-            if(files.active())return files.scrolling(held);
-            if(fieldMenu.active())return fieldMenu.scrolling(held);
-            if(shop.active())return shop.scrolling(held);
+            if(active(files))return files->scrolling(held);
+            if(active(fieldMenu))return fieldMenu->scrolling(held);
+            if(active(shop))return shop->scrolling(held);
             if(flow==NativeFlow::Menu)return Scroll::Row;
             if(flow==NativeFlow::RoadBattle)return roadBattle->scrolling(held);
             if(flow==NativeFlow::Training){
@@ -496,7 +591,7 @@ int wmain(int argc,wchar_t** argv){
             if(!releasedInput){screen(PointerScreen::None,10,false);return;}
             if(debug){
                 pointerScreen=PointerScreen::NativeMenu;
-                if(practice&&fieldMenu.active())fieldMenu.layout(navigation.pointer);
+                if(practice&&active(fieldMenu))fieldMenu->layout(navigation.pointer);
                 else if(practice&&practice->itemsOpen())practice->layout(navigation.pointer);
                 else if(practice||replay)screen(PointerScreen::None,19,false);
                 else debug->layout(navigation.pointer);
@@ -504,9 +599,9 @@ int wmain(int argc,wchar_t** argv){
             }
             if(updatePrompt.active()){pointerScreen=PointerScreen::Confirmation;updatePrompt.layout(navigation.pointer);return;}
             if(skip.active()){pointerScreen=PointerScreen::Confirmation;skip.layout(navigation.pointer);return;}
-            if(files.active()){pointerScreen=PointerScreen::NativeMenu;files.layout(navigation.pointer);return;}
-            if(fieldMenu.active()){pointerScreen=PointerScreen::NativeMenu;fieldMenu.layout(navigation.pointer);return;}
-            if(shop.active()){pointerScreen=PointerScreen::NativeMenu;shop.layout(navigation.pointer);return;}
+            if(active(files)){pointerScreen=PointerScreen::NativeMenu;files->layout(navigation.pointer);return;}
+            if(active(fieldMenu)){pointerScreen=PointerScreen::NativeMenu;fieldMenu->layout(navigation.pointer);return;}
+            if(active(shop)){pointerScreen=PointerScreen::NativeMenu;shop->layout(navigation.pointer);return;}
             if(flow==NativeFlow::Field&&story->field().choosing()){
                 pointerScreen=PointerScreen::NativeMenu;
                 navigation.pointer.layout(18001,{{0,menuArtwork.choiceBounds(0),true},
@@ -517,8 +612,8 @@ int wmain(int argc,wchar_t** argv){
             if(flow==NativeFlow::RoadBattle&&roadBattle->itemsOpen()){pointerScreen=PointerScreen::NativeMenu;roadBattle->layout(navigation.pointer);return;}
             if(flow==NativeFlow::Training){pointerScreen=PointerScreen::NativeMenu;training->layout(navigation.pointer);return;}
             if(flow==NativeFlow::Battle&&battlePlayer->outcome()&&!battlePlayer->returning()){pointerScreen=PointerScreen::NativeMenu;navigation.pointer.layout(17000,{{0,{200,278,450,325},true}},true,false);return;}
-            if(flow==NativeFlow::Story||flow==NativeFlow::Field||flow==NativeFlow::Battle||flow==NativeFlow::RoadBattle){screen(PointerScreen::None,16,false);return;}
-            if(flow==NativeFlow::Starting||flow==NativeFlow::Returning){screen(PointerScreen::None,15,false);return;}
+            if(flow==NativeFlow::Story||flow==NativeFlow::Field||flow==NativeFlow::Battle||flow==NativeFlow::RoadEntry||flow==NativeFlow::RoadBattle){screen(PointerScreen::None,16,false);return;}
+            if(flow==NativeFlow::Returning){screen(PointerScreen::None,15,false);return;}
             if(showingCard){screen(PointerScreen::Card,11,false);return;}
             if(services.movie){navigation.clear();screen(PointerScreen::Movie,12,false);return;}
             if(movieTail||session->script.stopped()||session->effects.busy(sessionTick)){navigation.clear();screen(PointerScreen::None,13,false);return;}
@@ -527,11 +622,12 @@ int wmain(int argc,wchar_t** argv){
         };
         bool running=true,movedField=false;double movieTick=0;uint64_t framesAtMovie=0;uint32_t movieCaptures=0,cutsceneStep=0;
         while(running){MSG message;while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message==WM_QUIT)running=false;TranslateMessage(&message);DispatchMessageW(&message);}if(!running)break;
-            if(!files.active()&&flow!=NativeFlow::Story&&flow!=NativeFlow::Opening&&
+            if(!active(files)&&flow!=NativeFlow::Story&&flow!=NativeFlow::Opening&&
                flow!=NativeFlow::Battle&&flow!=NativeFlow::Training)upcoming.discardIfReady();
             const auto now=Clock::now();const auto elapsed=std::chrono::duration<double>(now-begin).count();if(duration&&elapsed+elapsedBeforeReload>=duration)break;
             if(reloadTextures&&(!services.mixer||!services.mixer->busy()))break;
             if(test=="newgame"&&battleCompletedAt>=0&&elapsed-battleCompletedAt>=1)break;
+            if(test=="story-skip"&&battleStoryRoutes==1&&flow==NativeFlow::Story&&story->component()=="postcombat")break;
             if(eventRoute&&flow==NativeFlow::Field&&story->component()=="escort"&&story->tick()>=60)break;
             if((testReturn||test=="field"||test=="trainee")&&flow==NativeFlow::Field&&story->tick()>=530)break;
             if(test=="tour"&&flow==NativeFlow::Field&&story->tick()>=1820)break;
@@ -540,13 +636,13 @@ int wmain(int argc,wchar_t** argv){
             const bool consecutiveField=movedField;
             movedField=false;
             const double delta=std::chrono::duration<double>(now-last).count();last=now;
-            if(flow==NativeFlow::Story||flow==NativeFlow::Battle||flow==NativeFlow::Training||flow==NativeFlow::RoadBattle||flow==NativeFlow::Opening){
+            if(flow==NativeFlow::Story||flow==NativeFlow::Battle||flow==NativeFlow::Training||flow==NativeFlow::RoadEntry||flow==NativeFlow::RoadBattle||flow==NativeFlow::Opening){
                 campaignRemainder+=std::min(delta,.25)*60;
                 campaignTicks+=uint64_t(campaignRemainder);campaignRemainder-=std::floor(campaignRemainder);
             }
             const bool resized=window.updateSize(nativeMenu.settings().get("resolution"));
             const bool downscale=!showingCard&&!skip.active()&&!services.movie&&!IsIconic(window.handle)&&
-                !debug&&!fieldMenu.active()&&!files.active()&&!shop.active()&&
+                !debug&&!active(fieldMenu)&&!active(files)&&!active(shop)&&
                 (flow==NativeFlow::Story||flow==NativeFlow::Field||flow==NativeFlow::Battle||flow==NativeFlow::Training||flow==NativeFlow::RoadBattle||flow==NativeFlow::None)&&window.quality.sample(delta);
             if(resized||downscale){
                 sizeIntro();
@@ -557,13 +653,17 @@ int wmain(int argc,wchar_t** argv){
                     else render(sessionTick);
                     display.selectScene();
                 }else if((flow==NativeFlow::Story&&skip.active())||
-                   (flow==NativeFlow::Field&&(fieldMenu.active()||files.active()||shop.active()))){
+                   (flow==NativeFlow::Field&&(skip.active()||active(fieldMenu)||active(files)||active(shop)))){
                     window.viewport(*story,display);story->draw();display.selectScene();
-                }else if(flow==NativeFlow::RoadBattle&&fieldMenu.active()){
+                }else if(flow==NativeFlow::RoadBattle&&active(fieldMenu)){
                     window.viewport(*roadBattle,display);roadBattle->draw();display.selectScene();
                 }
             }
             auto input=window.sample();if(!releasedInput){if(!input.held)releasedInput=true;input={};}
+            if(releasedInput&&(flow==NativeFlow::Menu||(fieldMenu&&fieldMenu->page()==FieldMenu::Settings))){
+                if(window.input.orbitPressed&frontend::PadButton::L2)input.pressed|=frontend::PadButton::L1;
+                if(window.input.orbitPressed&frontend::PadButton::R2)input.pressed|=frontend::PadButton::R1;
+            }
             if(testScroll&&releasedInput&&debug&&debug->page()==Debug::Page::Items){
                 // Feed one edge followed by held samples, before menu routing.
                 const auto dir=debugStep==4?frontend::PadButton::Down:frontend::PadButton::Up;
@@ -576,8 +676,8 @@ int wmain(int argc,wchar_t** argv){
             if(test=="mouse"&&pointerScreen==PointerScreen::Title){
                 auto point=[&](uint32_t id){for(const auto& item:navigation.pointer.items())if(item.id==id)return std::pair{int(320+((item.bounds.left+item.bounds.right)/2-320)*14.f/15),int((item.bounds.top+item.bounds.bottom)/2)};throw std::runtime_error("Diagnostic menu item not visible");};
                 if(elapsed>=53&&!(diagnostics&256)){const auto [x,y]=point(1);navigation.pointer.move(x,y,640,448);diagnostics|=256;}
-                else if(elapsed>=54&&!(diagnostics&512)){const auto [x,y]=point(0);navigation.pointer.down(x,y,640,448);navigation.pointer.up(x,y,640,448);diagnostics|=512;}
-                else if(elapsed>=57&&!(diagnostics&1024)){const auto [x,y]=point(1);navigation.pointer.wheel(-120,x,y,640,448);diagnostics|=1024;}
+                else if(elapsed>=54&&!(diagnostics&512)){const auto [x,y]=point(2);navigation.pointer.down(x,y,640,448);navigation.pointer.up(x,y,640,448);diagnostics|=512;}
+                else if(elapsed>=57&&!(diagnostics&1024)){const auto [x,y]=point(1);navigation.pointer.wheel(120,x,y,640,448);diagnostics|=1024;}
                 else if(elapsed>=58&&!(diagnostics&2048)){const auto [x,y]=point(1);navigation.pointer.down(x,y,640,448);navigation.pointer.up(x,y,640,448);diagnostics|=2048;}
                 else if(elapsed>=61&&!(diagnostics&4096)){input={16,16};diagnostics|=4096;}
                 else if(elapsed>=62&&!(diagnostics&8192)){input={0x4000,0x4000};diagnostics|=8192;}
@@ -586,9 +686,8 @@ int wmain(int argc,wchar_t** argv){
                 navigation.pointer.down(320,224,640,448,true);navigation.pointer.up(320,224,640,448,true);
                 if(services.movie->picture()>=90)input={frontend::EscapeKey,frontend::EscapeKey};
             }
-            // Existing title regressions now return through the actual settings
-            // Back action instead of a fake automatic New Game -> title bounce.
-            if((test=="menu"||test=="mouse")&&flow==NativeFlow::Menu&&releasedInput)input={0x2000,0x2000};
+            // Exercise Settings, Back, Continue without sending desktop input.
+            if((test=="menu"||test=="mouse")&&flow==NativeFlow::Menu&&releasedInput&&elapsed>=56.2)input={0x2000,0x2000};
             if(input.pressed||input.held){navigation.pointer.keyboard();navigation.clear();}
             auto mouse=navigation.pointer.take();if(mouse.cancelled)navigation.clear();
             if(!releasedInput)mouse={};
@@ -597,7 +696,7 @@ int wmain(int argc,wchar_t** argv){
             const bool titleReady=flow==NativeFlow::None&&menuSeen&&pointerScreen==PointerScreen::Title&&
                 releasedInput&&!services.movie&&!movieTail&&!session->script.stopped();
             const bool fieldReady=flow==NativeFlow::Field&&story&&story->field().menuAvailable()&&
-                !fieldPaused&&!shop.active()&&!files.active()&&!fieldMenu.active()&&!story->field().encounter();
+                !fieldPaused&&!active(shop)&&!active(files)&&!active(fieldMenu)&&!story->field().encounter();
             if(testDebug&&releasedInput){
                 using namespace frontend::PadButton;
                 if(!debug&&!debugStep&&(titleReady||fieldReady)){
@@ -637,11 +736,11 @@ int wmain(int argc,wchar_t** argv){
                         input={grant[debugStep-1],0};++debugStep;
                     }else if(debug)throw std::runtime_error("F8 failed to exit Give items");
                     else if(debugStep==std::size(grant)+1&&fieldReady){input={Triangle,0};++debugStep;}
-                    else if(debugStep==std::size(grant)+2&&fieldMenu.active()){
-                        if(fieldMenu.command()=="Items"){input={Cross,0};++debugStep;menuAt=elapsed+.5;}
+                    else if(debugStep==std::size(grant)+2&&active(fieldMenu)){
+                        if(fieldMenu->command()=="Items"){input={Cross,0};++debugStep;menuAt=elapsed+.5;}
                         else input={Down,0};
                     }else if(debugStep==std::size(grant)+3&&elapsed>=menuAt){
-                        if(fieldMenu.page()!=FieldMenu::Items||fieldMenu.selectedItem()!=97||
+                        if(fieldMenu->page()!=FieldMenu::Items||fieldMenu->selectedItem()!=97||
                            story->field().progress().inventory.at(97)!=5||story->field().progress().inventory.at(867)!=2)
                             throw std::runtime_error("Missing item after F8 exit");
                         if(!captures.empty())capture(display,captures,"bag");
@@ -694,6 +793,7 @@ int wmain(int argc,wchar_t** argv){
             input.pressed&=~debugKey;input.held&=~debugKey;
             bool debugModal=bool(debug);
             if(!debug&&toggleDebug&&(titleReady||fieldReady)&&!updatePrompt.active()&&!skip.active()){
+                requireField();
                 try{
                     auto next=std::make_unique<Debug>(assets,storyRoutes);
                     if(fieldReady){auto state=story->snapshot();next->open(&state);}
@@ -711,7 +811,7 @@ int wmain(int argc,wchar_t** argv){
                 const bool cancel=toggleDebug||(input.pressed&frontend::EscapeKey)||(window.pad.pressed&Start);
                 auto switchInput=[&]{navigation.reset();releasedInput=false;last=Clock::now();};
                 auto resumeDebug=[&]{
-                    device.clear();practice.reset();replay.reset();fieldMenu.close();
+                    device.clear();practice.reset();replay.reset();fieldMenu->close();
                     if(story){window.viewport(*story,display);story->draw();device.source(story->audio());}
                     else{
                         display.gameAspect(frontend::authoredAspect);
@@ -726,15 +826,15 @@ int wmain(int argc,wchar_t** argv){
                         if(cancel||replay->finished())resumeDebug();
                         else{window.viewport(*replay,display);replay->draw();display.selectScene();}
                     }else if(practice){
-                        if(toggleDebug||(cancel&&!fieldMenu.active()&&!practice->itemsOpen()))resumeDebug();
-                        else if(fieldMenu.active()){
-                            const auto page=fieldMenu.page();
-                            auto result=fieldMenu.input(cancel?Circle:input.pressed,mouse);
+                        if(toggleDebug||(cancel&&!active(fieldMenu)&&!practice->itemsOpen()))resumeDebug();
+                        else if(active(fieldMenu)){
+                            const auto page=fieldMenu->page();
+                            auto result=fieldMenu->input(cancel?Circle:input.pressed,mouse);
                             if(result.item)practice->heal(result.item,result.actor);
                             if(result.sound>=0)practice->menuSound(result.sound);
-                            if(fieldMenu.page()!=page||result.item)switchInput();
+                            if(fieldMenu->page()!=page||result.item)switchInput();
                         }else if((input.pressed&Triangle)&&practice->menuAvailable()){
-                            fieldMenu.open(practice->beginMenu(),true);switchInput();
+                            fieldMenu->open(practice->beginMenu(),true);switchInput();
                         }else{
                             auto pressed=(window.input.pressed&All)|scroll;
                             if(window.input.orbitPressed&L2)pressed|=L1;
@@ -755,12 +855,13 @@ int wmain(int argc,wchar_t** argv){
                         const auto action=toggleDebug?Debug::Action::Close:debug->input(cancel?Circle:menuPressed,mouse,story.get());
                         if(action==Debug::Action::Granted){
                             const auto id=debug->lastGranted();
-                            fieldMenu.highlightItem(id);menuSound(1);
+                            fieldMenu->highlightItem(id);menuSound(1);
                             std::cout<<"debug_item id="<<id<<" loose="<<story->field().progress().inventory.at(id)<<'\n';
                         }else if(action==Debug::Action::Fight){
                             auto trial=debug->battle();
                             if(!trial)debug->notify("Restore party HP before starting.");
                             else{
+                                requireField();
                                 practice=std::make_unique<frontend::RoadBattle>(assets,root/"bin/Shaders/scene.hlsl",
                                     mailbox,debug->encounter(),std::move(*trial),nativeMenu.settings(),debug->seed());
                                 practice->enableLinkPractice();
@@ -796,7 +897,7 @@ int wmain(int argc,wchar_t** argv){
             if(!debugModal&&titleReady&&!input.pressed&&!input.held&&!mouse.activate&&!mouse.back&&!mouse.steps&&
                (testUpdate||GetForegroundWindow()==window.handle)){
                 auto tag=updates.poll();
-                if(testUpdate&&updateStep<2)tag="preview-2026.12.19";
+                if(testUpdate&&updateStep<2)tag=std::string(frontend::ReleaseCheck::current)+".1";
                 if(tag){
                     offered=*tag;updatePrompt.open();updateTick=sessionTick;
                     navigation.clear();navigation.pointer.cancel();mouse={};releasedInput=false;
@@ -810,14 +911,12 @@ int wmain(int argc,wchar_t** argv){
                 // Exercise real menu actions without opening a window, writing
                 // user preferences or relying on external input.
                 constexpr uint32_t steps[]{
-                    Cross,Cross,Down,Cross,Up,Cross,Circle,
-                    Down,Cross,Down,Cross,Circle,Down,Cross,Up,Cross,Circle,
-                    Down,Cross,Down,Cross,Circle,Circle,
-                    Up,Up,Cross
+                    Right,Left,Down,Right,Down,Left,Down,Right,
+                    R1,Down,Right,Left,R1
                 };
                 if(IsWindowVisible(window.handle))throw std::runtime_error("Hidden settings window became visible");
-                if(menuStep==4&&!window.input.borderless)throw std::runtime_error("Display did not enter borderless mode");
-                if(menuStep==6){
+                if(menuStep==1&&!window.input.borderless)throw std::runtime_error("Display did not enter borderless mode");
+                if(menuStep==2){
                     RECT r{};GetClientRect(window.handle,&r);
                     if(window.input.borderless||r.right!=LONG(clientWidth)||r.bottom!=LONG(clientHeight))
                         throw std::runtime_error("Windowed placement changed");
@@ -829,13 +928,15 @@ int wmain(int argc,wchar_t** argv){
                         throw std::runtime_error("PC settings route did not commit");
                     std::cout<<"settings_test passed steps="<<menuStep<<'\n';++menuStep;break;
                 }
-                input={steps[menuStep++],0};menuAt=elapsed+.32;
+                if(!menuStep&&elapsed<.40)menuAt=.40;
+                else {input={steps[menuStep++],0};menuAt=elapsed+.32;}
             }
             if(test=="menu"){
                 if(elapsed>=54&&!(diagnostics&1)){input={64,64};diagnostics|=1;}
-                else if(elapsed>=55&&!(diagnostics&2)){input={16,16};diagnostics|=2;}
+                else if(elapsed>=55&&!(diagnostics&2)){input={64,64};diagnostics|=2;}
                 else if(elapsed>=56&&!(diagnostics&4)){input={0x4000,0x4000};diagnostics|=4;}
-                else if(elapsed>=59&&!(diagnostics&8)){input={0x4000,0x4000};diagnostics|=8;}
+                else if(elapsed>=58&&!(diagnostics&8)){input={16,16};diagnostics|=8;}
+                else if(elapsed>=59&&!(diagnostics&128)){input={0x4000,0x4000};diagnostics|=128;}
             }
             if(test=="textures"||test=="newgame"||test=="newgame-cancel"){
                 // Normal title/menu input handlers only; no OS input injection.
@@ -843,24 +944,28 @@ int wmain(int argc,wchar_t** argv){
                     if(skip.active())input={skip.yes()?0x4000u:128u,0};
                     else if(!skipCommitted&&(pointerScreen==PointerScreen::Card||pointerScreen==PointerScreen::Intro))input={frontend::PadButton::Cross,0};
                 }
-                if(newgameStep==0&&menuSeen&&pointerScreen==PointerScreen::Title){input={frontend::PadButton::Cross,frontend::PadButton::Cross};newgameStep=1;}
-                else if(test=="textures"&&flow==NativeFlow::Menu&&releasedInput&&!reloadTextures&&elapsed>=nextNewgameInput){
-                    constexpr uint32_t steps[]{16,16,16,0x4000,64,0x4000,16,0x4000,0x2000};
-                    if(textureStep==6||textureStep==8){
-                        const auto expected=textureStep==6?frontend::AssetProfile::Custom:frontend::AssetProfile::Original;
-                        if(selected!=expected||nativeMenu.page().id!="textures"||nativeMenu.focused()!=(textureStep==6))
-                            throw std::runtime_error("Textures did not reload in the active submenu");
+                if(newgameStep==0&&menuSeen&&pointerScreen==PointerScreen::Title){
+                    if(test=="textures"){
+                        if(session->script.flags(928,2)!=2){
+                            if(elapsed>=nextNewgameInput){input={64,64};nextNewgameInput=elapsed+.27;}
+                        }else if(elapsed>=nextNewgameInput){
+                            input={0x4000,0x4000};newgameStep=1;
+                        }
+                    }else{input={frontend::PadButton::Cross,frontend::PadButton::Cross};newgameStep=1;}
+                }else if(test=="textures"&&flow==NativeFlow::Menu&&releasedInput&&!reloadTextures&&elapsed>=nextNewgameInput){
+                    using namespace frontend::PadButton;
+                    constexpr uint32_t steps[]{Down,Down,Down,Down,Right,Left,Circle};
+                    if(textureStep==5||textureStep==6){
+                        const auto expected=textureStep==5?frontend::AssetProfile::Custom:frontend::AssetProfile::Original;
+                        if(selected!=expected||nativeMenu.page().id!="settings"||nativeMenu.page().rows[nativeMenu.focused()].target!="textures")
+                            throw std::runtime_error("Texture reload lost the display row");
                     }
-                    if(textureStep==std::size(steps)){
-                        if(nativeMenu.page().id!="settings"||nativeMenu.page().rows[nativeMenu.focused()].target!="textures")
-                            throw std::runtime_error("Textures lost settings cursor");
-                        ++textureStep;break;
-                    }
+                    if(textureStep>=std::size(steps))throw std::runtime_error("Failed to leave settings");
                     input={steps[textureStep++],0};nextNewgameInput=elapsed+.35;
                 }
-                else if(newgameStep>=1&&newgameStep<=26&&flow==NativeFlow::Menu&&releasedInput&&elapsed>=nextNewgameInput){
-                    constexpr uint32_t buttons[]{0x4000,64,0x4000,0x2000,0x2000,64,0x4000,64,0x4000,0x2000,64,0x4000,0x2000,64,0x4000,0x2000,64,0x4000,0x2000,64,0x4000,0x2000,64,64,0x4000,0};
-                    input={buttons[newgameStep-1],buttons[newgameStep-1]};++newgameStep;nextNewgameInput=elapsed+.35;
+                if(test=="textures"&&textureStep==7&&pointerScreen==PointerScreen::Title&&menuSeen){
+                    if(session->script.flags(928,2)!=2)throw std::runtime_error("Settings cursor was not restored");
+                    ++textureStep;break;
                 }
                 if(test=="newgame-cancel"&&flow==NativeFlow::Opening&&services.movie){
                     if(!testedIgnoredMovieInput&&services.movie->picture()>=60){input={0xffff,0};
@@ -906,7 +1011,7 @@ int wmain(int argc,wchar_t** argv){
             }
             bool fieldBack=(window.input.pressed&frontend::EscapeKey)||(window.pad.pressed&frontend::PadButton::Start);
             if(test=="reload"&&releasedInput){
-                if((pointerScreen==PointerScreen::Title&&menuSeen)||files.page()==SaveMenu::Load)input={frontend::PadButton::Cross,0};
+                if((pointerScreen==PointerScreen::Title&&menuSeen)||(files&&files->page()==SaveMenu::Load))input={frontend::PadButton::Cross,0};
                 if(flow==NativeFlow::Field&&story->tick()>=30){
                     const auto& f=story->field();
                     if(f.map()!=163||f.progress().clock[1]!=12||f.progress().inventory.at(867)!=2||!f.progress().claimed.contains(2878))
@@ -917,10 +1022,10 @@ int wmain(int argc,wchar_t** argv){
             if(testSave&&releasedInput&&elapsed>=nextSave){
                 using namespace frontend::PadButton;
                 auto press=[&](uint32_t mask){input={mask,0};++saveStep;nextSave=elapsed+.22;};
-                if(files.active()){
-                    if(files.page()==SaveMenu::Error)throw std::runtime_error("Save menu reported error");
-                    if(files.page()==SaveMenu::Overwrite){
-                        input={files.selection()==1?Up:Cross,0};
+                if(active(files)){
+                    if(files->page()==SaveMenu::Error)throw std::runtime_error("Save menu reported error");
+                    if(files->page()==SaveMenu::Overwrite){
+                        input={files->selection()==1?Up:Cross,0};
                         nextSave=elapsed+.2;
                     }else switch(saveStep){
                     case 1:case 2:case 3:case 6:case 7:case 10:case 12:case 14:press(Cross);break;
@@ -933,23 +1038,23 @@ int wmain(int argc,wchar_t** argv){
                 }else if(saveStep==13&&pointerScreen==PointerScreen::Title&&menuSeen)press(Cross);
                 else if(saveStep==15&&flow==NativeFlow::Field&&rewardStep==4&&story->tick()>=55){
                     auto s=story->snapshot();
-                    if(s.progress.claimed!=files.saved().progress.claimed||!s.progress.claimed.contains(0xb3e)||
-                       s.progress.inventory!=files.saved().progress.inventory||s.progress.inventory.at(867)!=2||
+                    if(s.progress.claimed!=files->saved().progress.claimed||!s.progress.claimed.contains(0xb3e)||
+                       s.progress.inventory!=files->saved().progress.inventory||s.progress.inventory.at(867)!=2||
                        s.progress.clock[1]!=12||!story->field().reward().empty())throw std::runtime_error("Invalid saved reward or clock");
-                    if(s.map!=files.saved().map||s.pose.position!=files.saved().pose.position||
-                       s.progress.clock!=files.saved().progress.clock||s.itemChanges!=files.saved().itemChanges||
-                       s.schedules!=files.saved().schedules||s.campaign.eventVariables!=files.saved().campaign.eventVariables)
+                    if(s.map!=files->saved().map||s.pose.position!=files->saved().pose.position||
+                       s.progress.clock!=files->saved().progress.clock||s.itemChanges!=files->saved().itemChanges||
+                       s.schedules!=files->saved().schedules||s.campaign.eventVariables!=files->saved().campaign.eventVariables)
                         throw std::runtime_error("Continue changed saved state");
                     std::cout<<"save_roundtrip passed=1 map="<<s.map<<" hour="<<s.progress.clock[1]<<"\n";
                     ++saveStep;break;
                 }
             }
             if(testReturn&&flow==NativeFlow::Field&&releasedInput&&elapsed>=menuAt&&menuStep<2&&
-               (fieldMenu.active()||(story->tick()>=15&&story->field().menuAvailable()))){
+               (active(fieldMenu)||(story->tick()>=15&&story->field().menuAvailable()))){
                 if(!menuStep){
                     menuTick=story->tick();input={frontend::PadButton::Triangle,0};
                 }else{
-                    if(!fieldMenu.active()||story->tick()!=menuTick)throw std::runtime_error("Menu after duel failed");
+                    if(!active(fieldMenu)||story->tick()!=menuTick)throw std::runtime_error("Menu after duel failed");
                     if(!captures.empty())capture(display,captures,"post-duel-menu");
                     input={frontend::PadButton::Circle,0};
                 }
@@ -959,13 +1064,13 @@ int wmain(int argc,wchar_t** argv){
                 using namespace frontend::PadButton;
                 constexpr uint32_t actions[]={Triangle,Up,Cross,Cross,Triangle,Down,Down,Cross,Circle,Circle};
                 if(menuStep==std::size(actions)){
-                    if(fieldMenu.active()||story->field().progress().inventory.at(867)!=2||
+                    if(active(fieldMenu)||story->field().progress().inventory.at(867)!=2||
                        !story->field().progress().claimed.contains(2878))throw std::runtime_error("Field load verification failed");
                     std::cout<<"field_reload passed=1\n";break;
                 }
-                if(fieldMenu.active()||story->field().menuAvailable()){
-                    if((menuStep==3&&files.page()!=SaveMenu::Load)||(menuStep==4&&fieldMenu.active())||
-                       (menuStep==8&&fieldMenu.page()!=FieldMenu::Items))throw std::runtime_error("Field load screen mismatch");
+                if(active(fieldMenu)||story->field().menuAvailable()){
+                    if((menuStep==3&&files->page()!=SaveMenu::Load)||(menuStep==4&&active(fieldMenu))||
+                       (menuStep==8&&fieldMenu->page()!=FieldMenu::Items))throw std::runtime_error("Field load screen mismatch");
                     if(menuStep&&!captures.empty())capture(display,captures,"load-"+std::to_string(menuStep));
                     input={actions[menuStep++],0};menuAt=elapsed+.5;
                 }
@@ -973,25 +1078,25 @@ int wmain(int argc,wchar_t** argv){
                 using namespace frontend::PadButton;
                 // Game-local input only: no window messages or system pointer events.
                 constexpr uint32_t keys[]={Triangle,Cross,Cross,Circle,Circle,Down,Cross,Right,Left,Circle,
-                    Down,Down,Cross,Cross,Circle,Circle,Down,Cross,Circle,Triangle,Triangle,Circle,Triangle,Down,Down,Down,Cross,Cross,Circle,Down,Cross,Right,L1,R1,Circle,Circle,
+                    Down,Down,Cross,R1,L1,Circle,Down,Cross,Circle,Triangle,Triangle,Circle,Triangle,Down,Down,Down,Cross,Cross,Circle,Down,Cross,Right,L1,R1,Circle,Circle,
                     Triangle,Up,Cross,Square,Circle,Right,Down,Square,Circle,Left,Select,L3,Down,Square,Circle,Circle,Circle};
-                if(menuStep&&fieldMenu.active()&&story->tick()!=menuTick)throw std::runtime_error("Field advanced behind menu");
+                if(menuStep&&active(fieldMenu)&&story->tick()!=menuTick)throw std::runtime_error("Field advanced behind menu");
                 if(menuStep==std::size(keys)){
-                    if(fieldMenu.active()||files.active()||story->tick()<=menuTick)throw std::runtime_error("Menu failed to resume");
+                    if(active(fieldMenu)||active(files)||story->tick()<=menuTick)throw std::runtime_error("Menu failed to resume");
                     std::cout<<"field_menu_test passed steps="<<menuStep<<'\n';break;
                 }
-                if(fieldMenu.active()||story->field().menuAvailable()){
-                    if(!fieldMenu.active())menuTick=story->tick();
+                if(active(fieldMenu)||story->field().menuAvailable()){
+                    if(!active(fieldMenu))menuTick=story->tick();
                     using M=frontend::FieldMenu;
-                    if((menuStep==1&&fieldMenu.command()!="Status")||(menuStep==2&&fieldMenu.page()!=M::MemberSelect)||
-                       (menuStep==3&&fieldMenu.page()!=M::Status)||(menuStep==4&&fieldMenu.page()!=M::MemberSelect)||
-                       (menuStep==7&&fieldMenu.page()!=M::Items)||(menuStep==11&&fieldMenu.command()!="Friends")||
-                       (menuStep==13&&fieldMenu.page()!=M::Settings)||(menuStep==14&&nativeMenu.page().id!="graphics")||
-                       (menuStep==18&&files.page()!=SaveMenu::Load)||(menuStep==19&&fieldMenu.page()!=M::Root)||
-                       (menuStep==21&&fieldMenu.command()!="Load"))throw std::runtime_error("Wrong game menu step "+std::to_string(menuStep));
-                    if((menuStep==27&&fieldMenu.page()!=M::Friends)||(menuStep==28&&fieldMenu.page()!=M::Biography)||
-                       (menuStep==31&&fieldMenu.page()!=M::Friends))throw std::runtime_error("Friend book masking failed");
-                    if((menuStep==40||menuStep==44||menuStep==50)&&fieldMenu.page()!=M::Detail)throw std::runtime_error("Item detail not visible");
+                    if((menuStep==1&&fieldMenu->command()!="Status")||(menuStep==2&&fieldMenu->page()!=M::MemberSelect)||
+                       (menuStep==3&&fieldMenu->page()!=M::Status)||(menuStep==4&&fieldMenu->page()!=M::MemberSelect)||
+                       (menuStep==7&&fieldMenu->page()!=M::Items)||(menuStep==11&&fieldMenu->command()!="Friends")||
+                       (menuStep==13&&fieldMenu->page()!=M::Settings)||(menuStep==14&&nativeMenu.page().id!="game")||
+                       (menuStep==18&&files->page()!=SaveMenu::Load)||(menuStep==19&&fieldMenu->page()!=M::Root)||
+                       (menuStep==21&&fieldMenu->command()!="Load"))throw std::runtime_error("Wrong game menu step "+std::to_string(menuStep));
+                    if((menuStep==27&&fieldMenu->page()!=M::Friends)||(menuStep==28&&fieldMenu->page()!=M::Biography)||
+                       (menuStep==31&&fieldMenu->page()!=M::Friends))throw std::runtime_error("Friend book masking failed");
+                    if((menuStep==40||menuStep==44||menuStep==50)&&fieldMenu->page()!=M::Detail)throw std::runtime_error("Item detail not visible");
                     if(menuStep&&!captures.empty())capture(display,captures,"menu-"+std::to_string(menuStep));
                     input={keys[menuStep++],0};menuAt=elapsed+.48;
                 }
@@ -1028,7 +1133,9 @@ int wmain(int argc,wchar_t** argv){
             auto fileInput=releasedInput?(fieldBack?frontend::PadButton::Circle:input.pressed):0u;
             const bool storyConfirm=flow==NativeFlow::Story&&!skip.active()&&releasedInput&&
                 ((input.pressed&frontend::PadButton::Cross)||(test=="trainee"&&story->notice()&&uint64_t(story->tick())%60<2));
-            const auto policy=flow==NativeFlow::Story?frontend::SkipPolicy::Confirm:services.movie?(flow==NativeFlow::Opening?frontend::SkipPolicy::Confirm:frontend::SkipPolicy::Immediate):
+            const bool fieldCutscene=flow==NativeFlow::Field&&!fieldPaused&&!debugModal&&
+                !active(fieldMenu)&&!active(files)&&!active(shop)&&story->field().canSkipScene();
+            const auto policy=(flow==NativeFlow::Story||fieldCutscene)?frontend::SkipPolicy::Confirm:services.movie?(flow==NativeFlow::Opening?frontend::SkipPolicy::Confirm:frontend::SkipPolicy::Immediate):
                 (flow==NativeFlow::None&&!menuSeen&&!movieTail&&!skipCommitted?frontend::SkipPolicy::TitleConfirmButton:frontend::SkipPolicy::Unavailable);
             input.pressed=frontend::routeGamepadCutsceneInput(policy,input.pressed,releasedInput?window.pad.menuPressed:0);
             if((test=="cancel")&&services.movie&&services.cancellations==0&&services.movie->picture()>=90)input={frontend::EscapeKey,0};
@@ -1039,10 +1146,10 @@ int wmain(int argc,wchar_t** argv){
                 if(skipResult==frontend::SkipResult::Opened){++skipPrompts;skipOpenedAt=elapsed;pausedPicture=services.movie?services.movie->picture():0;}
                 if(skipResult==frontend::SkipResult::Declined)++skipDeclines;
                 if(skipNow)++skipConfirms;
-                if(skipNow&&!services.movie&&flow!=NativeFlow::Story){skipCommitted=true;sceneSkipPending=!showingCard;}
+                if(skipNow&&!services.movie&&flow==NativeFlow::None){skipCommitted=true;sceneSkipPending=!showingCard;}
                 if(services.movie)services.movie->pause(skip.active());else device.pause(skip.active());
                 if(skipResult==frontend::SkipResult::Opened&&story){pausedStoryTick=story->tick();pausedStoryAudio=story->audioFrames();}
-                std::cout<<"cutscene_skip state="<<(skip.active()?"prompt":skipNow?"confirmed":"declined")<<" source="<<(services.movie?"movie":"scene")
+                std::cout<<"cutscene_skip state="<<(skip.active()?"prompt":skipNow?"confirmed":"declined")<<" source="<<(services.movie?"movie":fieldCutscene?"field":"scene")
                     <<" picture="<<(services.movie?services.movie->picture():0)<<" wall_seconds="<<elapsed<<'\n';
             }
             if(policy==frontend::SkipPolicy::Unavailable&&(input.pressed&frontend::EscapeKey)){
@@ -1069,25 +1176,30 @@ int wmain(int argc,wchar_t** argv){
             }else if(skip.active()||skipResult==frontend::SkipResult::Declined){
                 if(services.movie&&services.movie->picture()!=pausedPicture)throw std::runtime_error("Movie advanced under skip confirmation");
                 if(story&&(story->tick()!=pausedStoryTick||story->audioFrames()>pausedStoryAudio+512))throw std::runtime_error("Story picture/audio advanced under skip confirmation");
-            }else if(flow==NativeFlow::RoadBattle&&fieldMenu.active()){
-                const auto before=fieldMenu.page();
-                auto action=fieldMenu.input(fileInput,mouse);
-                if(action.item){
-                    if(!roadBattle->heal(action.item,action.actor)){
-                        fieldMenu.open(roadBattle->beginMenu(),true);roadBattle->menuSound(2);
+            }else if(flow==NativeFlow::RoadBattle&&active(fieldMenu)){
+                const auto before=fieldMenu->page();
+                auto action=fieldMenu->input(fileInput,mouse);
+                if(action.discard.id){
+                    if(!roadBattle->discard(action.discard)){
+                        fieldMenu->open(roadBattle->beginMenu(),true);roadBattle->menuSound(2);
+                    }else roadBattle->menuSound(1);
+                }else if(action.item){
+                    if(!roadBattle->canUseItem()||!roadBattle->heal(action.item,action.actor)){
+                        fieldMenu->open(roadBattle->beginMenu(),true);roadBattle->menuSound(2);
                     }
                 }else if(action.sound>=0)roadBattle->menuSound(action.sound);
-                if(fieldMenu.page()!=before||action.item){
+                if(fieldMenu->page()!=before||action.item){
                     navigation.reset();releasedInput=false;last=Clock::now();
                 }
-            }else if(fieldMenu.active()&&!files.active()){
-                auto before=fieldMenu.page();const auto context=nativeMenu.context();
-                auto action=fieldMenu.input(fileInput,mouse);
-                if((!action.combo.empty()&&!story->setChain(fieldMenu.gear(),action.combo))||
-                   (action.gearSlot&&!story->equip(fieldMenu.gear(),action.gearSlot-1,action.gearItem))||
-                   (action.item&&!story->applyHealing(fieldMenu.medicine(),action.item,action.actor))){
+            }else if(active(fieldMenu)&&!active(files)){
+                auto before=fieldMenu->page();const auto context=nativeMenu.context();
+                auto action=fieldMenu->input(fileInput,mouse);
+                if((action.discard.id&&!story->discard(action.discard))||
+                   (!action.combo.empty()&&!story->setChain(fieldMenu->gear(),action.combo))||
+                   (action.gearSlot&&!story->equip(fieldMenu->gear(),action.gearSlot-1,action.gearItem))||
+                   (action.item&&!story->applyHealing(fieldMenu->medicine(),action.item,action.actor))){
                     // The suspended view is never authoritative over a changed field.
-                    fieldMenu.open(story->snapshot());action.sound=2;
+                    fieldMenu->open(story->snapshot());action.sound=2;
                 }
                 if(action.sound>=0)menuSound(action.sound);
                 if(action.changed){
@@ -1100,28 +1212,28 @@ int wmain(int argc,wchar_t** argv){
                 }
                 if(action.readContact)story->field().progress().counters[0x48000000u|action.readContact]=2;
                 if(action.load){
-                    files.open(SaveMenu::Load);
-                    upcoming.prepare(files.highlightedComponent(),nativeMenu.settings());
+                    files->open(SaveMenu::Load);
+                    prepareScene(files->highlightedComponent());
                 }
-                if(fieldMenu.page()!=before||context!=nativeMenu.context()||action.load){
+                if(fieldMenu->page()!=before||context!=nativeMenu.context()||action.load){
                     navigation.reset();releasedInput=false;last=Clock::now();
                 }
-            }else if(shop.active()){
+            }else if(active(shop)){
                 if(district&&releasedInput&&elapsed>=routeDelay){
                     using namespace frontend::PadButton;
                     constexpr uint32_t keys[]={Cross,Square,Square,Cross,Cross,Cross,Circle,Down,Cross,Cross,Cross,Cross,Circle,Circle};
                     if(traded>=std::size(keys))throw std::runtime_error("Shop did not return");
                     fileInput=keys[traded++];routeDelay=elapsed+.4;
                 }
-                const bool hadPortrait=shop.showPortrait();
-                shop.input(fileInput,mouse);
-                if(shop.active()&&shop.showPortrait()!=hadPortrait){
-                    story->field().shopPortrait(shop.showPortrait());
+                const bool hadPortrait=shop->showPortrait();
+                shop->input(fileInput,mouse);
+                if(active(shop)&&shop->showPortrait()!=hadPortrait){
+                    story->field().shopPortrait(shop->showPortrait());
                     window.viewport(*story,display);story->draw();display.selectScene();
                 }
                 if((fileInput&frontend::PadButton::Cross)||mouse.activate)menuSound(1);
                 else if((fileInput&frontend::PadButton::Directions)||mouse.steps||mouse.focus)menuSound(0);
-                if(!shop.active()){
+                if(!active(shop)){
                     story->finishShopping();navigation.reset();releasedInput=false;
                     const auto& inventory=story->field().progress().inventory;
                     if(district){
@@ -1129,34 +1241,35 @@ int wmain(int argc,wchar_t** argv){
                         if(inventory.at(0)!=75||inventory.at(823)!=2)throw std::runtime_error("Unexpected shop transaction");
                     }
                 }
-            }else if(files.active()){
-                const auto before=files.page();const auto selection=files.selection();
-                const auto result=files.input(fileInput,mouse);
-                if(files.page()==SaveMenu::Load)upcoming.prepare(files.highlightedComponent(),nativeMenu.settings());
-                if((fileInput&frontend::PadButton::Cross)||mouse.activate)menuSound(files.page()==SaveMenu::Error||files.page()==before?2:1);
-                else if(selection!=files.selection())menuSound(0);
-                if(before!=files.page()){
+            }else if(active(files)){
+                const auto before=files->page();const auto selection=files->selection();
+                const auto result=files->input(fileInput,mouse);
+                if(files->page()==SaveMenu::Load&&(before!=files->page()||selection!=files->selection()))
+                    prepareScene(files->highlightedComponent());
+                if((fileInput&frontend::PadButton::Cross)||mouse.activate)menuSound(files->page()==SaveMenu::Error||files->page()==before?2:1);
+                else if(selection!=files->selection())menuSound(0);
+                if(before!=files->page()){
                     releasedInput=false;navigation.reset();
-                    std::cout<<"save_menu from="<<before<<" to="<<files.page()<<" action="<<result<<'\n';
+                    std::cout<<"save_menu from="<<before<<" to="<<files->page()<<" action="<<result<<'\n';
                 }
                 if(result==SaveMenu::Restore){
                     auto previousCampaign=campaign;
                     bool committed=false;
                     try{
-                        auto next=loadScene(files.savedComponent());
-                        next->beginField(assets,files.saved());
+                        auto next=loadScene(files->savedComponent());
+                        next->beginField(assets,files->saved());
                         window.viewport(*next,display);next->draw();display.selectScene();
                         services.reset();device.source(next->audio());device.pause(false);
                         story=std::move(next);committed=true;
-                        fieldMenu.close();fieldMenu.highlightItem(0);flow=NativeFlow::Field;fieldPaused=false;last=Clock::now();
+                        fieldMenu->close();fieldMenu->highlightItem(0);flow=NativeFlow::Field;fieldPaused=false;last=Clock::now();
                         std::cout<<"save_loaded map="<<story->field().map()<<" play_ticks="<<story->field().progress().playTicks<<'\n';
                     }catch(const std::exception& e){
                         if(committed)throw;
                         campaign=std::move(previousCampaign);
                         std::cerr<<"Could not reopen field: "<<e.what()<<'\n';
-                        files.failed();
+                        files->failed();
                     }
-                }else if(result==SaveMenu::Title&&fieldMenu.active()){
+                }else if(result==SaveMenu::Title&&active(fieldMenu)){
                     navigation.reset();releasedInput=false;
                 }else if(result==SaveMenu::Title){
                     fieldPaused=false;device.pause(false);
@@ -1199,8 +1312,21 @@ int wmain(int argc,wchar_t** argv){
                     }
                 }
                 if(battlePlayer){window.viewport(*battlePlayer,display);battlePlayer->draw();display.selectScene();}
+            }else if(flow==NativeFlow::RoadEntry){
+                const double ms=std::chrono::duration<double,std::milli>(now-roadStart).count();
+                const auto tick=std::min(double(scene::CombatEntry::build),ms*.06);
+                if(preparingRoad.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+                    roadBattle=preparingRoad.get();
+                    roadBattle->takeEntry(*story,tick,roadSeed,!entryCue);
+                    if(!entryCue)device.source(roadBattle->audio());
+                    window.viewport(*roadBattle,display);roadBattle->draw();
+                    std::cout<<"road_entry prepare_ms="<<ms<<" handoff_tick="<<tick<<'\n';
+                    flow=NativeFlow::RoadBattle;
+                    last=Clock::now();
+                }else story->drawRoadTransition(float(tick),roadSeed);
+                display.selectScene();
             }else if(flow==NativeFlow::RoadBattle&&roadBattle->menuAvailable()&&(fileInput&frontend::PadButton::Triangle)){
-                fieldMenu.open(roadBattle->beginMenu(),true);roadBattle->menuSound(1);
+                fieldMenu->open(roadBattle->beginMenu(),true);roadBattle->menuSound(1);
                 navigation.reset();releasedInput=false;last=Clock::now();
             }else if(flow==NativeFlow::RoadBattle){
                 using namespace frontend::PadButton;
@@ -1208,7 +1334,11 @@ int wmain(int argc,wchar_t** argv){
                 if(window.input.orbitPressed&L2)pressed|=L1;
                 if(window.input.orbitPressed&R2)pressed|=R1;
                 if(roadBattle->itemsOpen())pressed|=fieldBack?Circle:scroll;
+                const bool entering=roadBattle->entering();
                 roadBattle->advance(delta,window.pad,held,pressed,releasedInput,mouse);
+                if(entering&&!roadBattle->entering()&&entryCue){
+                    device.source(roadBattle->audio());entryCue=false;
+                }
                 if(roadBattle->done()){
                     device.clear();
                     battleFrames+=roadBattle->statistics().frames;battleReadbacks+=roadBattle->statistics().readbacks;
@@ -1277,10 +1407,10 @@ int wmain(int argc,wchar_t** argv){
                         fieldChoice=0;navigation.reset();releasedInput=false;menuSound(1);
                     }
                 }else if((fileInput&frontend::PadButton::Triangle)&&story->field().menuAvailable()){
-                    fieldMenu.open(story->snapshot());navigation.reset();releasedInput=false;
+                    fieldMenu->open(story->snapshot());navigation.reset();releasedInput=false;
                     menuSound(1);
-                }else if(releasedInput&&fieldBack&&!story->field().sleeping()){
-                    files.open(SaveMenu::Pause);
+                }else if(!fieldCutscene&&releasedInput&&fieldBack&&!story->field().sleeping()){
+                    files->open(SaveMenu::Pause);
                     fieldPaused=true;device.pause(true);releasedInput=false;
                 }
                 auto controls=releasedInput?frontend::FieldInput::sample(window.input.held,window.input.pressed,window.pad,story->field().cue()!=0):frontend::FieldInput{};
@@ -1394,21 +1524,43 @@ int wmain(int argc,wchar_t** argv){
                         }else controls=f.direction(dx,dz);
                     }
                 }
-                if(!fieldPaused&&!fieldMenu.active()){
+                if(!fieldPaused&&!active(fieldMenu)){
                     // Field placements are integer 60 Hz keys. Raw wake-up
                     // jitter around a deadline can repeat one key, then skip
                     // the next. Keep the existing quarter-second catch-up cap.
                     const auto slots=cadence.elapsedSlots(now,consecutiveField,15);
                     ++fieldFrames;fieldMissed+=slots-1;
+                    controls.skipScene=fieldCutscene&&skipNow;
                     story->move(double(slots)/60,controls);
                     movedField=true;
                 }
                 if(const auto* e=story->field().encounter()){
+                    requireField();
                     device.clear();
-                    roadBattle=std::make_unique<frontend::RoadBattle>(assets,root/"bin/Shaders/scene.hlsl",mailbox,
-                        *e,story->snapshot(),nativeMenu.settings(),scriptRandom.next(),story.get());
-                    window.viewport(*roadBattle,display);roadBattle->draw();display.selectScene();device.source(roadBattle->audio());
-                    flow=NativeFlow::RoadBattle;++battleStarts;navigation.reset();releasedInput=false;last=Clock::now();
+                    roadSeed=scriptRandom.next();
+                    auto cue=story->beginRoadTransition();entryCue=bool(cue);
+                    if(cue)device.source(std::move(cue));
+                    roadStart=Clock::now();
+                    // Only owned data crosses to the worker. The field, input,
+                    // audio device and both presentation calls stay on this thread.
+                    preparingRoad=std::async(std::launch::async,
+                        [a=assets,path=root/"bin/Shaders/scene.hlsl",mailbox,encounter=*e,save=story->snapshot(),
+                         settings=nativeMenu.settings(),seed=roadSeed]()mutable{
+                            return std::make_unique<frontend::RoadBattle>(a,path,mailbox,encounter,
+                                std::move(save),settings,seed,nullptr,true);
+                        });
+                    flow=NativeFlow::RoadEntry;++battleStarts;navigation.reset();releasedInput=false;last=roadStart;
+                    continue;
+                }
+                if(const auto target=story->field().nextField()){
+                    auto origin=story->snapshot();
+                    origin.map=target->map;origin.point=target->point;
+                    storyFrames+=story->statistics().frames;storyReadbacks+=story->statistics().readbacks;
+                    device.clear();story.reset();++storyTransitions;
+                    story=loadScene(files->fieldComponent(target->map));
+                    story->beginField(assets,origin,false);
+                    story->field().resumeWake();
+                    device.source(story->audio());releasedInput=false;navigation.reset();last=Clock::now();
                     continue;
                 }
                 if(const auto event=story->field().storyEvent()){
@@ -1421,11 +1573,12 @@ int wmain(int argc,wchar_t** argv){
                     continue;
                 }
                 if(!fieldPaused&&story->field().shopping()){
-                    shop.open(story->field().progress(),story->field().shopCue());story->field().shopPortrait(shop.showPortrait());
+                    auto stockSnapshot=story->snapshot();
+                    shop->open(story->field().progress(),story->field().shopCue(),&stockSnapshot);story->field().shopPortrait(shop->showPortrait());
                     releasedInput=false;navigation.reset();
                 }
                 if(!fieldPaused&&story->field().atFlag()&&!story->field().sleeping()){
-                    files.open(story->field().saveOnly()?SaveMenu::Save:SaveMenu::Flag,story->snapshot());releasedInput=false;navigation.reset();
+                    files->open(story->field().saveOnly()?SaveMenu::Save:SaveMenu::Flag,story->snapshot());releasedInput=false;navigation.reset();
                     menuSound(1);
                 }
                 fieldWalked|=story->field().action()=="walk";
@@ -1458,9 +1611,13 @@ int wmain(int argc,wchar_t** argv){
                         window.viewport(*training,display);training->draw();display.selectScene();device.source(training->audio());
                         navigation.reset();skip.reset();flow=NativeFlow::Training;releasedInput=false;last=Clock::now();
                         const auto& lesson=training->lessons().program;
-                        if(const auto next=storyRoutes.component(lesson.file,lesson.event))upcoming.prepare(*next,nativeMenu.settings());
+                        if(const auto next=storyRoutes.component(lesson.file,lesson.event))prepareScene(*next);
                         std::cout<<"training_start lessons="<<training->lessons().program.lessons.size()<<'\n';
                         continue;
+                    }
+                    if(battle&&!combatCatalog){
+                        requireGroup("combat");
+                        combatCatalog=frontend::CombatResources::optional(assets);
                     }
                     const bool canStart=battle&&combatCatalog&&combatCatalog->coversRoster(*story->battleHandoff());
                     if(battle&&!canStart){
@@ -1505,7 +1662,7 @@ int wmain(int argc,wchar_t** argv){
                         // Don't read or write the live battle state until completion.
                         const auto& handoff=preparedCombat->handoff;
                         if(const auto next=storyRoutes.component(handoff.eventFile,handoff.eventScript))
-                            upcoming.prepare(*next,nativeMenu.settings());
+                            prepareScene(*next);
                         releasedInput=false;last=Clock::now();navigation.reset();SetWindowTextW(window.handle,L"Radiata Stories");
                         std::cout<<"battle_start map="<<preparedCombat->handoff.map<<" player="<<activation.playerHandle<<" target="<<activation.initialTarget<<" live_ai=true input=true native=true\n";
                     }else if(field){
@@ -1531,16 +1688,13 @@ int wmain(int argc,wchar_t** argv){
                     if(row.target=="textures"){preferences=nativeMenu.settings();reloadTextures=true;}
                 }
                 if(nativeMenu.context()!=oldContext){releasedInput=false;std::cout<<"native_menu_page id="<<nativeMenu.page().id<<'\n';}
-                if(action.exit!=frontend::MenuExit::None){flow=action.exit==frontend::MenuExit::Start?NativeFlow::Starting:NativeFlow::Returning;releasedInput=false;}
+                if(action.exit!=frontend::MenuExit::None){flow=NativeFlow::Returning;releasedInput=false;}
                 drawNativeMenu();
-            }else if(flow==NativeFlow::Starting||flow==NativeFlow::Returning){
+            }else if(flow==NativeFlow::Returning){
                 drawNativeMenu();
                 if(!services.mixer||!services.mixer->busy()){
-                    if(flow==NativeFlow::Starting){if(test.empty())nativeMenu.settings().save(root/"settings.txt");services.reset();
-                        services.startMovie(openingMovie);flow=NativeFlow::Opening;++openingStarts;framesAtMovie=renderer.statistics().frames;movieCaptures=0;
-                        upcoming.prepare("opening",nativeMenu.settings());
-                        std::cout<<"story_entry event=opening movie="<<openingMovie<<" iso=false guest_execution=false\n";
-                    }else{reset(true,0);session->advance(0,{},render);render(0);display.selectScene();}
+                    reset(true,titleSettings?2:0);titleSettings=false;
+                    session->advance(0,{},render);render(0);display.selectScene();
                 }
             }else if(showingCard){
                 card.advance(delta*60,skipCommitted);
@@ -1575,11 +1729,18 @@ int wmain(int argc,wchar_t** argv){
                         render(sessionTick);display.selectScene();
                     }
                     else if(reason==3){const auto choice=session->script.flags(928,2);++selections;
-                        if(choice==0){campaignTicks=0;campaignRemainder=0;services.reset();navigation.reset();nativeMenu.open("settings");flow=NativeFlow::Menu;releasedInput=false;++settingsEntries;drawNativeMenu();
-                            std::cout<<"menu_selection choice=0 result=newgame_settings\nnative_menu_page id=settings\n";
+                        if(choice==0){
+                            campaignTicks=0;campaignRemainder=0;services.reset();navigation.reset();releasedInput=false;
+                            services.startMovie(openingMovie);flow=NativeFlow::Opening;++openingStarts;framesAtMovie=renderer.statistics().frames;movieCaptures=0;
+                            prepareScene("opening");
+                            std::cout<<"menu_selection choice=0 result=newgame\nstory_entry event=opening movie="<<openingMovie<<" iso=false guest_execution=false\n";
+                        }else if(choice==2){
+                            services.reset();navigation.reset();nativeMenu.open("settings");titleSettings=true;
+                            flow=NativeFlow::Menu;releasedInput=false;++settingsEntries;drawNativeMenu();
+                            std::cout<<"menu_selection choice=2 result=settings\nnative_menu_page id=settings\n";
                         }else{
-                            services.reset();navigation.reset();files.open(SaveMenu::Load);
-                            upcoming.prepare(files.highlightedComponent(),nativeMenu.settings());
+                            services.reset();navigation.reset();requireGroup("saves");makeSaveMenu();files->open(SaveMenu::Load);
+                            prepareScene(files->highlightedComponent());
                             flow=NativeFlow::Continue;releasedInput=false;
                             std::cout<<"menu_selection choice="<<choice<<" result=continue\n";
                         }
@@ -1597,13 +1758,13 @@ int wmain(int argc,wchar_t** argv){
             display.antialiasing(hasWorld&&nativeMenu.settings().get("antialiasing")!=0);
             if(debug&&!practice&&!replay)display.overlay(debug->sprites(menuArtwork));
             else if(updatePrompt.active())display.overlay(menuArtwork.confirmation(updatePrompt,offered));
-            else if(shop.active())display.overlay(shop.sprites());
-            else if(files.active())display.overlay(files.sprites(),files.fullPage());
-            else if(fieldMenu.active())display.overlay(fieldMenu.sprites(),true);
+            else if(active(shop))display.overlay(shop->sprites());
+            else if(active(files))display.overlay(files->sprites(),files->fullPage());
+            else if(active(fieldMenu))display.overlay(fieldMenu->sprites(),true);
             else if(flow==NativeFlow::Field&&story->field().choosing())display.overlay(menuArtwork.choice(story->field().options(),fieldChoice));
             else display.overlay(menuArtwork.confirmation(skip));
             pointerLayout();display.present();if(services.movie)services.movie->afterPresent();
-            if(district&&shop.active()&&!captures.empty()&&storeCapture!=traded&&elapsed>=routeDelay-.06){
+            if(district&&active(shop)&&!captures.empty()&&storeCapture!=traded&&elapsed>=routeDelay-.06){
                 storeCapture=traded;capture(display,captures,"shop-"+std::to_string(traded));
             }
             if(!captures.empty()){
@@ -1644,7 +1805,11 @@ int wmain(int argc,wchar_t** argv){
                     for(unsigned i=0;i<std::size(ticks);++i)if(!(storyCaptures&(1u<<i))&&story->tick()>=ticks[i]){
                         capture(display,captures,(story->component()=="opening"?"story":story->component())+"-"+std::to_string(ticks[i]));storyCaptures|=1u<<i;}}
                 if(flow==NativeFlow::None&&!services.movie&&!movieTail&&sessionTick>=600&&!(diagnostics&16)){capture(display,captures,"intro");diagnostics|=16;}
-                if(menuSeen&&!(diagnostics&32)){capture(display,captures,"menu");diagnostics|=32;}
+                if(menuSeen&&!(diagnostics&32)){capture(display,captures,resumeTextures?"menu-return":"menu");diagnostics|=32;}
+                if(test=="textures"&&!resumeTextures&&menuSeen&&flow==NativeFlow::None&&
+                   session->script.flags(928,2)==2&&elapsed+.03>=nextNewgameInput&&!(diagnostics&512)){
+                    capture(display,captures,"menu-settings");diagnostics|=512;
+                }
                 if(restarts&&sessionTick>=600&&!(diagnostics&64)){capture(display,captures,"restart");diagnostics|=64;}
             }
             if(frames)intervals.push_back(std::chrono::duration<double,std::milli>(now-previousPresent).count());previousPresent=now;++frames;cadence.submitted(now);
@@ -1684,10 +1849,10 @@ int wmain(int argc,wchar_t** argv){
         if(reloadTextures&&running&&(!duration||elapsedBeforeReload+seconds<duration)){
             elapsedBeforeReload+=seconds;resumeTextures=true;continue;
         }
-        if(test=="textures"&&textureStep!=10)throw std::runtime_error("Texture setting diagnostic incomplete");
+        if(test=="textures"&&textureStep!=8)throw std::runtime_error("Texture setting diagnostic incomplete");
         if(testUpdate&&updateStep!=4)throw std::runtime_error("Incomplete update diagnostic");
         if(testDebug&&debugStep!=100)throw std::runtime_error("Incomplete debug diagnostic at "+std::to_string(debugStep));
-        if(test=="settings"&&menuStep!=27)throw std::runtime_error("Incomplete settings diagnostic");
+        if(test=="settings"&&menuStep!=14)throw std::runtime_error("Incomplete settings diagnostic");
         if(test=="battle"&&(battleStarts!=1||battleCompletions!=1||completedSpecialHits!=1))throw std::runtime_error("Live battle diagnostic did not complete through authored special");
         if(eventRoute){
             if(waypoint!=route.size()||flow!=NativeFlow::Field||battleStarts||storyTransitions!=3||
@@ -1728,10 +1893,14 @@ int wmain(int argc,wchar_t** argv){
             if(combatCatalog&&preparedCombats!=1)throw std::runtime_error("Native battle resources were not prepared");
         }
         if((test=="story-skip"||test=="story-audio-skip")&&(storySkipStep!=7||storyBoundaries!=0||storyTransitions!=1||battleStarts!=1||battleCompletions!=1||skipDeclines!=1||skipConfirms!=2))throw std::runtime_error("Story skips did not route opening to arena to completed battle");
+        if(test=="story-skip"&&(battleStoryRoutes!=1||flow!=NativeFlow::Story||!story||story->component()!="postcombat"))
+            throw std::runtime_error("Battle did not enter the postcombat scene");
         break;
         }
     }catch(const ClosedDuringLoad&){
-        // WM_CLOSE has already destroyed the window; no further presentation.
+        // A timed launch may exit during a wait, but a route diagnostic
+        // cannot pass without reaching its normal completion checks.
+        if(!test.empty()){std::cerr<<"Diagnostic interrupted during loading\n";result=1;}
     }catch(const std::exception& e){std::cerr<<"native_frontend_failure "<<e.what()<<'\n';if(!hidden)MessageBoxA(nullptr,e.what(),"Radiata Stories",MB_OK|MB_ICONERROR);result=1;}
     std::cout.rdbuf(oldOut);std::cerr.rdbuf(oldError);return result;
 }

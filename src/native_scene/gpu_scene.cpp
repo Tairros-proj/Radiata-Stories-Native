@@ -2,6 +2,7 @@
 #include "camera.h"
 #include "overlay_camera.h"
 #include "terrain_apron.h"
+#include "world_materials.h"
 #include "particles.h"
 #include <Windows.h>
 #include <d3d11.h>
@@ -51,7 +52,7 @@ struct MorphConstants {std::array<uint32_t,4> info{};std::array<Vec4,16> weights
 }
 struct GpuScene::Impl {
     struct DrawGpu {ComPtr<ID3D11ShaderResourceView> texture;uint32_t firstIndex,indices,w,h;float alphaScale;std::optional<Blend> blend;std::optional<bool> uvOffsetEnabled;
-        bool solid=false;ComPtr<ID3D11ShaderResourceView> filtered;};
+        bool solid=false,cutout=false;SurfaceSides sides=SurfaceSides::Inherit;ComPtr<ID3D11ShaderResourceView> filtered;};
     struct MeshGpu {ComPtr<ID3D11Buffer> vertex,index,influences,morphs;ComPtr<ID3D11ShaderResourceView> morphView;std::vector<DrawGpu> groups;
         size_t firstGroup=0;};
     const Scene &scene;uint32_t width,height;bool authoredLens=false;Statistics stats;std::string adapterName;
@@ -196,7 +197,7 @@ GpuScene::GpuScene(const Scene &scene,const gpu::TextureAssets &textures,const s
     }
     const auto lensCode=compile(shader,"psLens","ps_5_0");
     hr(p.device->CreatePixelShader(lensCode->GetBufferPointer(),lensCode->GetBufferSize(),nullptr,&p.lensPs),"Native depth-of-field PS");
-    struct Resident {std::string name;ComPtr<ID3D11ShaderResourceView> texture;uint32_t w,h;float alpha;bool solid=false;};
+    struct Resident {std::string name;ComPtr<ID3D11ShaderResourceView> texture;uint32_t w,h;float alpha;bool solid=false,cutout=false;};
     std::vector<Resident> resident;
     uint64_t totalMorphDeltas=0;std::vector<bool> morphOwners(scene.nodes.size());
     for(const auto &m:scene.meshes){Impl::MeshGpu mesh{};
@@ -256,7 +257,8 @@ GpuScene::GpuScene(const Scene &scene,const gpu::TextureAssets &textures,const s
         cursor+=group.indexCount;Impl::DrawGpu draw{};draw.firstIndex=group.firstIndex;draw.indices=group.indexCount;draw.blend=group.blend;draw.uvOffsetEnabled=group.uvOffsetEnabled;
         if(group.blend&&uint32_t(*group.blend)>uint32_t(Blend::Brighten))throw std::runtime_error("Invalid GPU submesh material");
         auto found=std::find_if(resident.begin(),resident.end(),[&](const auto &entry){return entry.name==group.texture;});
-        if(found!=resident.end()){draw.texture=found->texture;draw.w=found->w;draw.h=found->h;draw.alphaScale=found->alpha;draw.solid=found->solid;}
+        draw.sides=group.sides;
+        if(found!=resident.end()){draw.texture=found->texture;draw.w=found->w;draw.h=found->h;draw.alphaScale=found->alpha;draw.solid=found->solid;draw.cutout=found->cutout;}
         else {
             auto texture=group.texture.empty()?gpu::TextureHandle{}:textures.find(group.texture);
             if(!group.texture.empty()&&!texture)throw std::runtime_error("Missing native texture: "+group.texture);
@@ -271,7 +273,10 @@ GpuScene::GpuScene(const Scene &scene,const gpu::TextureAssets &textures,const s
             const unsigned opaque=draw.alphaScale>1.f?128u:255u;
             draw.solid=draw.w>=16&&draw.h>=16&&draw.w<=2048&&draw.h<=2048&&
                 std::all_of(image.pixels.begin(),image.pixels.end(),[opaque](uint32_t pixel){return (pixel>>24)>=opaque;});
-            resident.push_back({group.texture,draw.texture,draw.w,draw.h,draw.alphaScale,draw.solid});++p.stats.textureUploads;
+            // The filtering budget is not a sidedness signal: a solid 8K
+            // replacement can be ineligible for mips without being a cutout.
+            draw.cutout=!draw.solid&&std::any_of(image.pixels.begin(),image.pixels.end(),[](uint32_t pixel){return (pixel>>24)==0;});
+            resident.push_back({group.texture,draw.texture,draw.w,draw.h,draw.alphaScale,draw.solid,draw.cutout});++p.stats.textureUploads;
         }
         mesh.groups.push_back(std::move(draw));}
         if(cursor!=m.indices.size())throw std::runtime_error("Incomplete GPU submesh coverage");
@@ -653,7 +658,8 @@ void GpuScene::render(const Frame &frame,size_t camera,const ParticleSystem::Pos
         D3D11_MAPPED_SUBRESOURCE mapped{};hr(c->Map(p.particleConstants.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped),"Update native particle camera/clock");
         std::memcpy(mapped.pData,&data,sizeof(data));c->Unmap(p.particleConstants.Get(),0);particleCamera=space;
     };
-    const float clear[4]={0,0,0,1};c->ClearRenderTargetView(p.target.Get(),clear);c->ClearDepthStencilView(p.depthView.Get(),D3D11_CLEAR_DEPTH,1,0);
+    const auto& bg=frame.environmentColour;
+    const float clear[4]={bg[0],bg[1],bg[2],1};c->ClearRenderTargetView(p.target.Get(),clear);c->ClearDepthStencilView(p.depthView.Get(),D3D11_CLEAR_DEPTH,1,0);
     ID3D11RenderTargetView *target=p.target.Get();c->OMSetRenderTargets(1,&target,p.depthView.Get());
     c->OMSetBlendState(p.blend.Get(),nullptr,0xffffffff);c->OMSetDepthStencilState(p.depthState.Get(),0);c->RSSetState(p.raster.Get());
     D3D11_VIEWPORT viewport{0,0,float(p.width),float(p.height),0,1};c->RSSetViewports(1,&viewport);
@@ -827,14 +833,17 @@ void GpuScene::render(const Frame &frame,size_t camera,const ParticleSystem::Pos
         const auto selectedVp=insetPass?insetVp:layer?overlayVp:vp;
         const auto transform=shadow?XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(shadow->projection.data()))*selectedVp:selectedVp;
         Constants data{};XMStoreFloat4x4(&data.wvp,skinned?transform:XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(pose.world.data()))*transform);
-        if(skinned){const auto palette=skinPalette(source,frame);D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(skinned){const auto palette=skinPalette(source,frame,n.meshSource,i);D3D11_MAPPED_SUBRESOURCE mapped{};
             hr(c->Map(p.skinConstants.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped),"Update native joint palette");
             const size_t bytes=palette.size()*sizeof(Matrix);std::memcpy(mapped.pData,palette.data(),bytes);c->Unmap(p.skinConstants.Get(),0);
             ID3D11Buffer *buffer=p.skinConstants.Get();c->VSSetConstantBuffers(2,1,&buffer);p.stats.skinPaletteBytes+=bytes;++p.stats.skinDraws;}
         const auto &material=p.scene.meshes[n.mesh].material;
-        if(!shadow){const auto world=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(pose.world.data()));
+        auto* faceRaster=p.raster.Get();
+        if(!shadow&&material.cullBack){
+            const auto world=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(pose.world.data()));
             const bool mirrored=(XMVectorGetX(XMMatrixDeterminant(world))<0)!=material.reverseWinding;
-            c->RSSetState(!material.cullBack?p.raster.Get():mirrored?p.mirroredBackRaster.Get():p.backRaster.Get());}
+            faceRaster=mirrored?p.mirroredBackRaster.Get():p.backRaster.Get();
+        }
         c->OMSetBlendState(p.materialBlends.at(size_t(material.blend)).Get(),nullptr,0xffffffff);
         c->OMSetDepthStencilState(material.depthWrite?p.writeDepth.Get():p.depthState.Get(),0);
         data.tint=pose.color;data.tint[3]*=geometryOpacity(i);
@@ -850,6 +859,7 @@ void GpuScene::render(const Frame &frame,size_t camera,const ParticleSystem::Pos
         size_t groupIndex=mesh.firstGroup;
         for(size_t draw=0;draw<mesh.groups.size();++draw){
             const auto& group=mesh.groups[groupIndex];
+            if(!shadow&&material.cullBack)c->RSSetState(cullSurface(material,group.sides,group.cutout)?faceRaster:p.raster.Get());
             if(++groupIndex==mesh.groups.size())groupIndex=0;
             if(!shadow)data.uvOffsetPrecision=material.uvOffsetEnabled&&group.uvOffsetEnabled.value_or(true)?Vec4{pose.uvOffset[0],pose.uvOffset[1],material.uvFractionBits?4096.f:0.f,0}:Vec4{};
             const auto authoredBlend=group.blend.value_or(material.blend);
@@ -1065,19 +1075,58 @@ void GpuScene::render(const Frame &frame,size_t camera,const ParticleSystem::Pos
 }
 void GpuScene::retainScene(GpuScene& source){
     auto& src=*source.impl;auto& dst=*impl;
-    D3D11_TEXTURE2D_DESC desc{};src.color->GetDesc(&desc);
-    desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
-    ComPtr<ID3D11Texture2D> image;
-    hr(src.device->CreateTexture2D(&desc,nullptr,&image),"Create outgoing scene");
-    ComPtr<IDXGIResource> shared;hr(image.As(&shared),"Share outgoing scene");
-    HANDLE handle=nullptr;hr(shared->GetSharedHandle(&handle),"Outgoing GPU handle");
     src.context->OMSetRenderTargets(0,nullptr,nullptr);
-    src.context->CopyResource(image.Get(),src.color.Get());++src.stats.screenCopies;
-    source.wait(); // One cross-device write. Once opened, the copy is immutable.
+    // While the battle device is preparing, animate from the field's
+    // immutable snapshot. Transfer its original pixels, never the zoom
+    // already composited into the presentation buffer.
+    ComPtr<ID3D11Resource> original;
+    if(&src!=&dst&&src.outgoing)src.outgoing->GetResource(&original);
+    D3D11_TEXTURE2D_DESC desc{};src.color->GetDesc(&desc);
+    if(original){
+        ComPtr<ID3D11Texture2D> saved;
+        hr(original.As(&saved),"Read transition dimensions");
+        saved->GetDesc(&desc);desc.MipLevels=1;
+    }
     ComPtr<ID3D11Texture2D> local;
-    hr(dst.device->OpenSharedResource(handle,IID_PPV_ARGS(&local)),"Open outgoing scene");
+    if(&src==&dst)local=src.color;
+    else{
+        auto* surface=original?original.Get():src.color.Get();
+        desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> image;
+        ComPtr<IDXGIResource> shared;
+        HANDLE handle=nullptr;
+        if(SUCCEEDED(src.device->CreateTexture2D(&desc,nullptr,&image))&&
+           SUCCEEDED(image.As(&shared))&&SUCCEEDED(shared->GetSharedHandle(&handle))&&handle&&
+           SUCCEEDED(dst.device->OpenSharedResource(handle,IID_PPV_ARGS(&local)))){
+            src.context->CopySubresourceRegion(image.Get(),0,0,0,0,surface,0,nullptr);
+            ++src.stats.screenCopies;
+            source.wait();
+        }else{
+            // Some device pairs (notably independent software adapters)
+            // cannot exchange shared surfaces. Bridge mip zero once at
+            // handoff, never per frame, retaining the original dimensions.
+            auto stage=desc;
+            stage.MiscFlags=stage.BindFlags=0;
+            stage.Usage=D3D11_USAGE_STAGING;stage.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> bridge;
+            hr(src.device->CreateTexture2D(&stage,nullptr,&bridge),"Create transition bridge");
+            src.context->CopySubresourceRegion(bridge.Get(),0,0,0,0,surface,0,nullptr);
+            D3D11_MAPPED_SUBRESOURCE read{};
+            hr(src.context->Map(bridge.Get(),0,D3D11_MAP_READ,0,&read),"Read transition bridge");
+            ++src.stats.readbacks;
+            D3D11_SUBRESOURCE_DATA upload{read.pData,read.RowPitch,0};
+            desc.MiscFlags=0;
+            const auto result=dst.device->CreateTexture2D(&desc,&upload,&local);
+            src.context->Unmap(bridge.Get(),0);
+            hr(result,"Upload transition bridge");
+        }
+        src.outgoing.Reset();
+    }
+    dst.outgoing.Reset();
     // The sweep integrates a long line in the source image. Build a local
     // pyramid once so the spacing between taps doesn't create repeated edges.
+    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;desc.MipLevels=0;
     ComPtr<ID3D11Texture2D> pyramid;
     hr(dst.device->CreateTexture2D(&desc,nullptr,&pyramid),"Create transition pyramid");

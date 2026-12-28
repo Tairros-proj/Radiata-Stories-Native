@@ -30,6 +30,9 @@ public:
         unsigned low,high,opener,next,branch,miss,hit,post;
         unsigned idleMin,idleMax,moveTicks,moveAwayGap,retreatGuard,afterAction;
         std::vector<Lane> lanes;
+        // An enemy and recruit can share an actor number while using
+        // different equipment, selectors and combat action pages.
+        std::vector<unsigned> strikes,utilities;
         bool follow(bool landed,unsigned roll)const{return next&&roll<(landed?hit:miss);}
         const Lane* choose(float gap,unsigned roll)const{
             for(const auto& lane:lanes)
@@ -71,9 +74,10 @@ public:
     const Profile* hostile(unsigned actor)const{
         auto found=foes_.find(actor);return found==foes_.end()?nullptr:&found->second;
     }
-    const Link* partner(unsigned actor,unsigned hp,unsigned maximum)const{
-        auto found=party_.find(actor);
-        if(found==party_.end())return nullptr;
+    const Link* partner(unsigned actor,unsigned hp,unsigned maximum,bool challenger=false)const{
+        const auto& table=challenger?duels_:party_;
+        auto found=table.find(actor);
+        if(found==table.end())return nullptr;
         const auto pct=percent(hp,maximum);
         for(const auto& row:found->second)if(pct>=row.low&&pct<=row.high)return &row;
         throw std::runtime_error("Missing ally HP interval");
@@ -128,17 +132,29 @@ public:
         }
         check(!(options>>magic));
         check(bool(allies>>magic>>n)&&magic=="RADIATA_PARTY_DECISIONS_V3"&&n>0&&n<=1024);
+        auto readBands=[&](auto& table,bool duel){
         while(n--){
             Link r{};
             unsigned count;
             check(bool(allies>>id>>r.low>>r.high>>r.opener>>r.next>>r.branch>>r.miss>>r.hit>>r.post
                 >>r.idleMin>>r.idleMax>>r.moveTicks>>r.moveAwayGap>>r.retreatGuard>>r.afterAction>>count));
             check(!r.afterAction||r.afterAction==10);
-            check(id>1&&id<1000&&r.low&&r.low<=r.high&&r.high<=100&&(r.opener==14||r.opener==25||r.opener==26)&&
+            check(id>1&&id<(duel?2000u:1000u)&&r.low&&r.low<=r.high&&r.high<=100&&(r.opener==14||r.opener==25||r.opener==26)&&
                 (r.next==26?(r.branch&&r.branch<3600):(!r.next&&!r.branch&&!r.miss&&!r.hit))&&
                 r.hit<=100&&r.miss<=100&&r.post<=3600);
             check(r.idleMin<=r.idleMax&&r.idleMax<=3600&&r.moveTicks&&r.moveTicks<=3600&&
                 r.moveAwayGap<65536&&r.retreatGuard<=3600&&bool(r.moveAwayGap)==bool(r.retreatGuard)&&count&&count<=64);
+            if(duel){
+                unsigned primary,utility,clip;
+                check(bool(allies>>primary>>utility)&&primary&&primary<=16&&utility<=16);
+                for(unsigned i=0;i<primary+utility;++i){
+                    check(bool(allies>>clip)&&clip>=25&&clip<=255);
+                    check(std::find(r.strikes.begin(),r.strikes.end(),clip)==r.strikes.end()&&
+                          std::find(r.utilities.begin(),r.utilities.end(),clip)==r.utilities.end());
+                    (i<primary?r.strikes:r.utilities).push_back(clip);
+                }
+                check(r.strikes.front()==r.opener);
+            }
             unsigned start=0,stop=0,roll=100;
             while(count--){
                 Lane lane{};unsigned kind;
@@ -155,20 +171,24 @@ public:
                 r.lanes.push_back(lane);
             }
             check(roll==100);
-            party_[id].push_back(std::move(r));
+            table[id].push_back(std::move(r));
         }
-        support.load(allies);
-        check(!(allies>>magic));
-        for(auto& [actor,rows]:party_){
+        for(auto& [actor,rows]:table){
             std::sort(rows.begin(),rows.end(),[](const Link& a,const Link& b){return a.low<b.low;});
             unsigned last=0;
             for(auto& r:rows){check(r.low==last+1);last=r.high;}
             check(last==100);
         }
+        };
+        readBands(party_,false);
+        support.load(allies);
+        check(bool(allies>>magic>>n)&&magic=="RADIATA_DUEL_DECISIONS_V1"&&n>0&&n<=1024);
+        readBands(duels_,true);
+        check(!(allies>>magic));
     }
 private:
     friend struct MissionProbe;
     std::map<unsigned,Profile> foes_;
-    std::map<unsigned,std::vector<Link>> party_;
+    std::map<unsigned,std::vector<Link>> party_,duels_;
 };
 }

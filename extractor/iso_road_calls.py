@@ -35,7 +35,7 @@ def attempts(rows, duration):
         # or failed marker search must never become a body at the origin.
         require(w[:2]==[[0x1000030,8001,0],[0x03ee0001]] and
                 len(w[2])==3 and w[2][:2]==[0x200002a,0x400003ee] and
-                1<w[2][2]<=8 and len(w[3])==5 and w[3][1:3]==[7,0x10001] and
+                1<w[2][2]<=10 and len(w[3])==5 and w[3][1:3]==[7,0x10001] and
                 w[3][3]>>16==1 and w[3][4]>>8==0x10c and
                 w[4:14]==[[0x110,1006,17],[0x200001c,1006,0],[9959],
                          [9959,0x03ef0001],[9959,0x03ef0000],[0x82000005,1007,0],
@@ -81,19 +81,29 @@ def selection(data):
         check(leaf+5,4,0,[0x30000|group])
         require(0<lower<100,'Invalid reinforcement roll')
         return lower
-    require(len(rows)>436,'Truncated reinforcement behavior')
-    check(5,0x2016,5,[0,0xfffffffe])
-    check(7,0x1002,1,[0xff0006,1])
-    hp = compare(8,[0x04ff0106,0xff0006])
-    check(13,0x1007,1,[0x03ff0206,0xff0006,hp])
-    check(17,4,0,[0])
-    check(19,4,0,[1])
+    # The single-state profile enters the same range/cluster policy
+    # directly. It has no HP switch or low-health exception.
+    single = bool(rows) and rows[0]['opcode']==4
+    require(len(rows)>(263 if single else 436),'Truncated reinforcement behavior')
+    if single:
+        check(0,4,0,[0])
+        hp = 0
+    else:
+        check(5,0x2016,5,[0,0xfffffffe])
+        check(7,0x1002,1,[0xff0006,1])
+        hp = compare(8,[0x04ff0106,0xff0006])
+        check(13,0x1007,1,[0x03ff0206,0xff0006,hp])
+        check(17,4,0,[0])
+        check(19,4,0,[1])
     # 3d65b8..6790 sets condition 2 when a cluster reaches the authored
     # minimum count. 3d6a60 latches it, 3dc20c exposes it in result 1.
-    alert = rows[31]['operands']
+    watch = 12 if single else 31
+    alert = rows[watch]['operands']
     require(len(alert)==4 and alert[:2]==[2,0] and 0<alert[3]<=5,'Invalid cluster watch')
-    check(31,0x2026,0x75,alert)
+    check(watch,0x2026,0x75,alert)
     radius, = struct.unpack('<f',struct.pack('<I',alert[2]))
+    if single:
+        rows = [None]*112 + rows
     check(201,0x2027,1,[2])
     check(202,0x1007,1,[0xff0006,0xff0105,0])
     check(203,0x1009,4,[rows[298]['offset'],0xff0006])
@@ -104,14 +114,18 @@ def selection(data):
         check(i+2,0x1007,1,[0x03ff0106,0xff0005,near])
         check(i+5,0x1007,1,[0x04ff0006,0xff0005,near])
         check(i+6,0x1007,1,[0x03ff0106,0xff0005,far])
+    require(0<near<far<65536 and 0<radius<65536,'Invalid call thresholds')
+    thresholds=(alert[3],radius,hp,near,far,roll(214,227,249,0),roll(256,269,291,0),
+                roll(308,317,335,0),roll(342,351,369,0))
+    if single:
+        return (*thresholds,100)
     # Property 6 is zero for a primary melee plus category-3 utility.
     check(382,0x2016,5,[6,0xfffffffe])
     check(383,0x1007,1,[0xff0006,0xff0005,0])
     check(385,0x201b,0,[0xff0004])
     check(386,0x1007,1,[0x03ff0006,0xff0005,near])
     require(0<hp<100 and 0<near<far<65536 and 0<radius<65536,'Invalid call thresholds')
-    return (alert[3],radius,hp,near,far,roll(214,227,249,0),roll(256,269,291,0),
-            roll(308,317,335,0),roll(342,351,369,0),roll(388,401,430,1))
+    return (*thresholds,roll(388,401,430,1))
 
 
 def markers(src):

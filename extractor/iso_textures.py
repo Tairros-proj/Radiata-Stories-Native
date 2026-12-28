@@ -7,7 +7,8 @@ Runtime generate() reads only the ISO, scripts and recipe selectors.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -82,6 +83,31 @@ def _png(image):
     return out.getvalue()
 
 
+class _MaterialEncoder:
+    """Map archives share artwork at different offsets, with different headers.
+
+    Still decode and validate each selector. Avoid repeating PNG compression
+    for equal RGBA pixels within this job; never read previously written files.
+    """
+    def __init__(self, budget=48*1024*1024):
+        self.remaining = budget
+        self.cache = OrderedDict()
+
+    def __call__(self, image):
+        key = image.size, hashlib.sha256(image.tobytes()).digest()
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        data = _png(image)
+        if len(data) <= 4*1024*1024:
+            while self.cache and (self.remaining < len(data) or len(self.cache) >= 2048):
+                self.remaining += len(self.cache.popitem(last=False)[1])
+            if len(data) <= self.remaining:
+                self.cache[key] = data
+                self.remaining -= len(data)
+        return data
+
+
 def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
     recipes = json.loads(CATALOG.read_text(encoding='utf-8'))
     missing = wanted - recipes.keys()
@@ -106,6 +132,7 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
 
     disc = Disc(iso)
     index = disc.resource(5)
+    encode = _MaterialEncoder() if len(direct) > 1 else _png
     for source, entries in direct.items():
         block = source_block(disc, index, *source)
         for (offset, palette), names in entries.items():
@@ -113,10 +140,11 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
             if offset + size + 16 > len(block):
                 raise ValueError(f'Truncated FIS record for {names[0]}')
             image = texture(block[offset:offset+size+16], palette)
-            data = _png(image)
+            data = encode(image)
             for name in names:
                 emit(name, data)
     if composed:
+        del encode
         from iso_texture_ui import Art
         art = Art(disc, index)
         for name, instruction in composed.items():

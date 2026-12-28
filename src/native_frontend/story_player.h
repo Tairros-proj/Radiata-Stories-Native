@@ -5,10 +5,12 @@
 #include "dialogue_window.h"
 #include "faces.h"
 #include "speech_markers.h"
+#include <set>
 
 namespace radiata::frontend {
 void bindActorModels(const AssetProfiles&,const std::filesystem::path&,scene::AnimationController&);
-void bindActorMotions(const AssetProfiles&,const std::filesystem::path&,scene::AnimationController&,size_t& residentBytes);
+void bindActorMotions(const AssetProfiles&,const std::filesystem::path&,scene::AnimationController&,size_t& residentBytes,
+                      const std::set<std::string>& owners={});
 // Composes native scene/script, named skeletal clips and resident dialogue
 // audio. Movie/music requests continue through the supplied existing owner.
 // Dialogue completion comes from the shared source-derived logical timeline.
@@ -31,7 +33,7 @@ public:
     const scene::DialogueLayout* layout()const{return page()?&layouts_.page(page()->id):nullptr;}
     uint64_t completedPages()const{return dialogue_.completedPages();}
     void setDialogueMode(scene::DialogueMode mode){dialogue_.setMode(mode);mode_=mode;}
-    void cancelDialogue(){dialogue_.cancel();windows_.cancel();pendingWindow_=false;}
+    void cancelDialogue(){releaseSpeaker();dialogue_.cancel();windows_.cancel();pendingWindow_=false;}
     const scene::SpeakerWindows& windows()const{return windows_;}
     const scene::SpeakerNames& names()const{return names_;}
     // Portrait/event placement can override the source no-portrait fallback.
@@ -57,6 +59,9 @@ private:
     scene::FaceAnimator faces_;
     SpeechMarkers speechMarkers_;
     bool hasSpeechMarkers_=false;
+    std::string speaking_;
+    bool voiced_=false;
+    void releaseSpeaker();
     scene::FaceServices faceServices_;
     scene::TimedStoryServices services_;
     scene::SceneScript script_;

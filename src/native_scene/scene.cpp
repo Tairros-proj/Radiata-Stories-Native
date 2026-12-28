@@ -17,7 +17,10 @@ struct Reader {
     explicit Reader(const std::filesystem::path &file) {
         std::ifstream input(file,std::ios::binary|std::ios::ate);
         const std::streamoff size=input.tellg();
-        check(size>=0&&size<=64*1024*1024,"Native scene missing or exceeds budget");
+        // The combined travel district exceeds 64 MiB after Fort Helencia.
+        // Keep a hard file limit and independent decoded geometry budgets.
+        check(size>=0,"Native scene missing");
+        check(size<=96*1024*1024,"Native scene exceeds 96 MiB budget");
         data.resize(size_t(size));
         check(bool(input.seekg(0).read(data.data(),size))&&input.peek()==std::char_traits<char>::eof(),"Cannot read native scene");
     }
@@ -80,7 +83,8 @@ Scene::Scene(const std::filesystem::path &file) {
     const bool motion3=motion4||std::memcmp(magic,"RNMOTN03",8)==0;
     const bool motion2=motion3||std::memcmp(magic,"RNMOTN02",8)==0;
     motionOnly=motion2||std::memcmp(magic,"RNMOTN01",8)==0;
-    const bool version20=std::memcmp(magic,"RNSCEN20",8)==0;
+    const bool version21=std::memcmp(magic,"RNSCEN21",8)==0;
+    const bool version20=version21||std::memcmp(magic,"RNSCEN20",8)==0;
     const bool version19=version20||std::memcmp(magic,"RNSCEN19",8)==0;
     const bool version18=version19||std::memcmp(magic,"RNSCEN18",8)==0;
     const bool version17=version18||std::memcmp(magic,"RNSCEN17",8)==0;
@@ -102,7 +106,9 @@ Scene::Scene(const std::filesystem::path &file) {
     check(particles||std::memcmp(magic,"RNSCENE1",8)==0,"Unknown native scene version");
     // A field binds its scheduled cast once, even though only a subset is
     // enabled at any given hour. Earth Valley brings the shared set to 10,073.
-    const auto nc=r.count(motionOnly?4096:16384),mc=r.count(4096),cc=r.count(32768);ticksPerSecond=r.number();
+    // Packed field scenes include dormant patrols and adjacent map rigs.
+    // Their node indices are 32-bit. Keep the skeleton-only limit separate.
+    const auto nc=r.count(motionOnly?4096:32768),mc=r.count(4096),cc=r.count(32768);ticksPerSecond=r.number();
     if(motion4){motionDuration=r.number();check(*motionDuration>=0&&*motionDuration<=1e9f,"Invalid native motion duration");}
     check(!motionOnly||mc==0,"Native motion contains geometry");
     check(ticksPerSecond>0 && ticksPerSecond<=1000,"Invalid native scene clock");
@@ -116,9 +122,14 @@ Scene::Scene(const std::filesystem::path &file) {
         if(version7)n.inheritColor=r.flag();
         if(version14)n.fitSkeletalNearPlane=r.flag();
         if(version18)n.cameraSpace=r.count(1);
+        if(version21)n.meshSource=r.value<int32_t>();
         check(n.fov>=0 && n.fov<3.14159265f && n.nearPlane>0 && n.farPlane>n.nearPlane,"Invalid scene camera");
         check(fileNames_.emplace(n.name,nodes.size()).second,"Duplicate native node name");
         nodes.push_back(std::move(n));
+    }
+    if(version21)for(const auto& n:nodes)if(n.meshSource!=-1){
+        check(n.mesh>=0&&uint32_t(n.meshSource)<nc&&nodes[n.meshSource].mesh==n.mesh&&
+              nodes[n.meshSource].meshSource==-1,"Invalid native mesh instance");
     }
     uint64_t totalVertices=0,totalIndices=0,totalKeys=0,totalMorphDeltas=0;std::vector<bool> morphOwners(nc);
     for(uint32_t i=0;i<mc;++i){
@@ -128,8 +139,12 @@ Scene::Scene(const std::filesystem::path &file) {
         if(version5)m.material.lighting=Lighting(r.count(uint32_t(Lighting::Ambient)));
         if(version6)m.material.blend=Blend(r.count(uint32_t(Blend::Brighten)));
         if(version14)m.material.cullBack=r.flag();
+        if(version21)m.material.sides=SurfaceSides(r.count(2));
         auto vc=r.count(1000000),ic=r.count(3000000);
-        totalVertices+=vc;totalIndices+=ic;check(totalVertices<=1000000 && totalIndices<=3000000,"Scene geometry budget exceeded");
+        totalVertices+=vc;totalIndices+=ic;
+        // A district contains all its rooms and roads, with separate skin,
+        // index and vertex checks per mesh above. Keep aggregate caps too.
+        check(totalVertices<=1250000 && totalIndices<=3750000,"Scene geometry budget exceeded");
         check(ic%3==0,"Native mesh indices are not triangles");
         m.vertices.reserve(vc);m.indices.reserve(ic);
         for(uint32_t v=0;v<vc;++v)m.vertices.push_back({r.vector<3>(),r.vector<3>(),r.vector<2>(),r.vector<4>()});
@@ -151,6 +166,7 @@ Scene::Scene(const std::filesystem::path &file) {
             for(uint32_t g=0;g<gc;++g){Submesh group{r.value<uint32_t>(),r.value<uint32_t>(),r.string()};
                 if(version10){const auto mode=r.count(5);if(mode<4)group.blend=Blend(mode);else if(mode==5)group.blend=Blend::Brighten;}
                 if(version13){const auto mode=r.count(2);if(mode<2)group.uvOffsetEnabled=bool(mode);}
+                if(version21)group.sides=SurfaceSides(r.count(2));
                 check(group.firstIndex==cursor&&group.indexCount&&group.indexCount%3==0&&group.indexCount<=ic-cursor,"Invalid submesh range");
                 cursor+=group.indexCount;m.submeshes.push_back(std::move(group));}
             check(!gc||cursor==ic,"Incomplete submesh coverage");}
@@ -377,6 +393,7 @@ Frame Scene::evaluate(float ticks,std::span<const NodeAnimation> animation,std::
         case Property::ParticleColor:
             for(unsigned j=0;j<3;++j)frame.birthControls.push_back({uint32_t(c.node),c.property,j,v[j]});
             break;
+        case Property::BirthVelocity:case Property::BirthSpread:
         case Property::BirthExtent:case Property::BirthVerticalSpeed:case Property::BirthRadialSpeed:case Property::BirthCone:case Property::BirthScale:
             check(c.axis<3&&c.dimensions==1&&std::isfinite(v[0])&&std::abs(v[0])<=1e6f&&
                 (c.property!=Property::BirthExtent||v[0]>=0),"Invalid emitter motion value");
@@ -455,15 +472,28 @@ Frame Scene::evaluate(float ticks,std::span<const NodeAnimation> animation,std::
     for(size_t i=0;i<local.size();++i)for(size_t k=0;k<4;++k)frame.nodes[i].color[k]*=inheritedTint[i][k];
     frame.hierarchy=std::move(hierarchy);return frame;
 }
-std::vector<Matrix> skinPalette(const Mesh &mesh,const Frame &frame){
+std::vector<Matrix> skinPalette(const Mesh &mesh,const Frame &frame,int32_t owner,size_t placement){
     using namespace DirectX;
     check(mesh.bones.size()<=256 && mesh.influences.size()==mesh.vertices.size(),"Invalid skin binding");
     check(frame.hierarchy.size()==frame.nodes.size(),"Missing skeletal hierarchy");
+    // Skin matrices already include world space. Convert the posed owner
+    // back to its mesh space before applying this instance's own world.
+    auto instance=XMMatrixIdentity();
+    if(owner>=0){
+        const auto source=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.nodes.at(owner).world.data()));
+        const auto target=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.nodes.at(placement).world.data()));
+        const float det=XMVectorGetX(XMMatrixDeterminant(source));
+        // Some visibility curves collapse their parent to zero on transition.
+        // Never send a non-finite palette to the GPU.
+        if(std::isfinite(det)&&std::abs(det)>1.e-12f)instance=XMMatrixInverse(nullptr,source)*target;
+        else instance=XMMatrixScaling(0,0,0);
+    }
     std::vector<Matrix> palette;palette.reserve(mesh.bones.size());
     for(const auto &bone:mesh.bones){check(bone.node<frame.hierarchy.size(),"Invalid skin bone");Matrix matrix;
         const auto bind=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(bone.inverseBind.data()));
         const auto world=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.nodes[bone.node].world.data()));
-        XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(matrix.data()),bind*world);palette.push_back(matrix);}
+        const auto posed=bind*world;
+        XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(matrix.data()),owner>=0?posed*instance:posed);palette.push_back(matrix);}
     return palette;
 }
 void Scene::appendActor(Scene part){
@@ -481,6 +511,7 @@ void Scene::appendActor(Scene part){
         if(n.fov)n.cameraTarget+=base;
         if(n.parent>=0)n.parent+=base;
         if(n.mesh>=0)n.mesh+=firstMesh;
+        if(n.meshSource>=0)n.meshSource+=int32_t(base);
         nodes.push_back(std::move(n));
     }
     for(auto& m:part.meshes){

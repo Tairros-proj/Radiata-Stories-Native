@@ -25,6 +25,14 @@ def decode_voice_markers(data, program):
                 length, identity, zero = struct.unpack_from('<III', data, pos+4)
                 require(zero == 0 and 32 <= length <= end-pos and length%16 == 0, 'Invalid speech marker record extent')
                 body=pos+16; extent, count, times_at, values_at = struct.unpack_from('<4I', data, body)
+                if (length,extent,count,times_at,values_at)==(32,16,0,16,16):
+                    # A present, deliberately empty VSC owns a silent mouth.
+                    # Native catalogues keep the binding as a zero-duration
+                    # neutral interval; absent and malformed VSCs still fail.
+                    if identity==program:
+                        found.append(dict(first_tick=0,ends=[0],values=[0]))
+                    pos+=length
+                    continue
                 require(extent == length-16 and 2 <= count <= 65536 and times_at == 16 and
                         values_at == times_at+2*count and values_at+count <= extent, 'Invalid speech marker arrays')
                 times=struct.unpack_from('<'+'H'*count, data, body+times_at)

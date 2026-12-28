@@ -35,7 +35,7 @@ public:
     }
     void discardIfReady(){if(ready())pending_={};}
     static std::string fieldComponent(const std::string& component){
-        return component=="arrival"||component=="gate"?"escort":component;
+        return component=="arrival"||component=="gate"||component=="summons"||component=="helencia"||component=="elfborder"?"escort":component;
     }
     static std::string destination(const StoryScene& scene,const StoryRoutes& routes){
         try{

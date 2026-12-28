@@ -26,7 +26,7 @@ struct NativeMenuRow {
     MenuRect bounds;int value=0;
 };
 struct NativeMenuPage {std::string id,title;std::vector<NativeMenuRow> rows;};
-enum class MenuExit {None,Start,Title};
+enum class MenuExit {None,Title};
 struct MenuResult {bool move=false,confirm=false,changed=false;MenuExit exit=MenuExit::None;};
 // The same page/stack/input handler is usable for settings and later menus.
 // Screen content and actions are data, not one bespoke input loop per page.
@@ -41,6 +41,15 @@ public:
     uint32_t focused()const{return focus;}
     const GameSettings& settings()const{return preferences;}
     bool selected(const NativeMenuRow& row)const;
+    bool isSettings()const;
+    unsigned tab()const;
+    std::string valueLabel(const NativeMenuRow& row)const;
+    static constexpr unsigned tabCount=3;
+    static MenuRect tabBounds(unsigned i){return {52+180.f*i,74,228+180.f*i,109};}
+    static MenuRect arrowBounds(const NativeMenuRow& row,bool next){
+        const float x=next?549.f:333.f;
+        return {x,row.bounds.top,x+34,row.bounds.bottom};
+    }
     uint64_t context()const{return generation;}
 private:
     std::map<std::string,NativeMenuPage> pages;
@@ -53,6 +62,7 @@ private:
     void addPcSettings();
     void refreshMods();
     void showMods(size_t index);
+    void switchTab(unsigned index);
     void enter(const std::string& id);
     MenuResult back();
 };
@@ -79,9 +89,10 @@ class NativeMenuArtwork {
     friend class FormationMenu;
 public:
     NativeMenuArtwork(const std::filesystem::path& font,const gpu::TextureAssets& textures);
-    std::vector<scene::CanvasSprite> sprites(const NativeMenu& menu)const;
+    std::vector<scene::CanvasSprite> sprites(const NativeMenu& menu,bool inField=false)const;
     std::vector<scene::CanvasSprite> confirmation(const CutsceneSkip& menu,std::string_view update={})const;
     std::vector<scene::CanvasSprite> choice(const std::array<std::string,2>&,unsigned selected)const;
+    std::vector<scene::CanvasSprite> installation(unsigned verifiedPercent)const;
     static MenuRect choiceBounds(unsigned i){return {184,175+46.f*i,456,221+46.f*i};}
 private:
     BitmapFont font;

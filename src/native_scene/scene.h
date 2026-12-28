@@ -20,7 +20,9 @@ struct MorphDelta {Vec3 position,normal;};
 struct MorphShape {uint32_t node;float initial=0,minimum=0,maximum=100;std::vector<MorphDelta> deltas;};
 enum class Lighting : uint32_t { Unlit, Ambient };
 enum class Blend : uint32_t { Opaque, Alpha, Add, Subtract, Brighten };
-struct Submesh {uint32_t firstIndex,indexCount;std::string texture;std::optional<Blend> blend;std::optional<bool> uvOffsetEnabled;};
+enum class SurfaceSides : uint32_t { Inherit, Front, Both };
+struct Submesh {uint32_t firstIndex,indexCount;std::string texture;std::optional<Blend> blend;std::optional<bool> uvOffsetEnabled;
+    SurfaceSides sides=SurfaceSides::Inherit;};
 struct Material {
     bool uvOffsetEnabled=false;
     uint32_t uvFractionBits=0;
@@ -30,6 +32,7 @@ struct Material {
     bool depthWrite=false; // Legacy authored 2D scenes retain their accepted ordering.
     bool cullBack=false;
     bool reverseWinding=false; // Runtime winding classification for reflected source meshes.
+    SurfaceSides sides=SurfaceSides::Inherit;
 };
 struct Mesh {
     std::string id, texture;std::vector<Vertex> vertices;std::vector<uint32_t> indices;Material material;
@@ -54,9 +57,10 @@ struct Node {
     // environment batches. Keep depth tests against actors and solid walls.
     bool lateTranslucent=false;
     bool effectSurface=false; // Runtime classification; never inferred from brightness.
+    int32_t meshSource=-1; // Resolved placement owning a shared map skin.
 };
 enum class Property : uint32_t { Position, Scale, Rotation, Visibility, Color, Opacity, Ambient, EmissionRate, ParticleColor, UvOffset, Control, MorphWeight,
-    BirthExtent, BirthVerticalSpeed, BirthRadialSpeed, BirthCone, BirthScale };
+    BirthExtent, BirthVerticalSpeed, BirthRadialSpeed, BirthCone, BirthScale, BirthVelocity, BirthSpread };
 template<size_t N> struct Distribution {uint32_t mode=0;std::array<float,N> mean{},spread{};};
 struct Sprite {Vec4 bounds,uv;float durationTicks;};
 struct Emitter {
@@ -167,10 +171,13 @@ struct Frame {
     // Optional camera-dependent scenery opacity. Empty preserves authored
     // materials; the view handler supplies one factor per scene node.
     std::vector<float> geometryOpacity;
+    // The camera environment doubles as the clear colour on indoor maps
+    // where the FSS disables distance fog.
+    Vec3 environmentColour{};
 };
 Vec3 sample(const Channel &channel,float ticks);
 Vec4 sample(const QuaternionChannel &channel,float ticks);
-std::vector<Matrix> skinPalette(const Mesh &mesh,const Frame &frame);
+std::vector<Matrix> skinPalette(const Mesh &mesh,const Frame &frame,int32_t owner=-1,size_t placement=0);
 // Control tracks are authored queries, not automatic visual effects/events.
 // Clip selection uses the last exact-value marker (duplicate values matter),
 // or the next strictly later key. Missing markers are explicit, not tick zero.

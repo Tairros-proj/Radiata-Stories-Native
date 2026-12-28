@@ -9,6 +9,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <DirectXMath.h>
+#include <DirectXCollision.h>
 
 namespace radiata::frontend {
 namespace {
@@ -35,7 +36,8 @@ FieldInput FieldInput::sample(uint32_t held,uint32_t pressed,const GamepadFrame&
     return {x/length,y/length,dialogue?cross:interact,!dialogue&&cross&&!interact};
 }
 FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path& config,
-    scene::AnimationController& animation,uint32_t map,uint32_t point,FieldProgress progress):animation_(animation),progress_(std::move(progress)){
+    scene::AnimationController& animation,scene::FaceAnimator& faces,uint32_t map,uint32_t point,FieldProgress progress,
+    std::optional<EventPlacement> placement):animation_(animation),faces_(faces),progress_(std::move(progress)){
     talk_.load(assets);
     challenges_.load(assets.resolve("Config/resident-challenges.txt").path);
     const auto& world=animation.scene();
@@ -44,6 +46,7 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
     check(bool(in>>magic>>maps>>actors>>music_>>std::quoted(node)>>model_>>std::quoted(graph_)>>walk_>>run_)
         &&(magic=="RADIATA_FIELDS_V2"||magic=="RADIATA_FIELDS_V3")&&maps>0&&maps<=256&&actors<=512&&walk_>0&&run_>=walk_&&run_<128,"Invalid native field catalog");
     const bool district=magic=="RADIATA_FIELDS_V2";
+    if(!district)authoredShotNear_=world.nodes.at(world.find("StoryCamera")).nearPlane;
     kick_.load(assets.resolve(district?"Config/field-kicks.txt":"Config/escort-kicks.txt").path);
     kick_.loadEffects(assets);
     if(district){
@@ -106,7 +109,9 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
             check(bool(portraits>>id>>model>>tuple[0]>>tuple[1]>>tuple[2])&&id&&model&&
                   std::abs(tuple[0])<320&&tuple[1]>0&&tuple[1]<240&&tuple[2]>0&&tuple[2]<1024,
                   "Invalid field portrait lens");
-            const auto name="Actor/"+std::to_string(id)+":0";
+            // A generic speaker can be a particular EVD instance (e.g.
+            // Heavy Guardsman 1064:102). Do not borrow a different guard.
+            const auto name="Actor/"+std::to_string(id&65535)+":"+std::to_string(id>>16);
             if(district&&name!=world.nodes[actor_].name)continue;
             const auto owner=world.find(name);
             check(animation_.hasModel(owner,model),"Unavailable field portrait rig");
@@ -140,10 +145,11 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
     }
     if(!eventPath.empty()){
         std::ifstream catalog(eventPath);unsigned count;
-        check(bool(catalog>>magic>>count)&&magic=="RADIATA_FIELD_EVENTS_V1"&&count<=1024,"Invalid field event catalog");
+        check(bool(catalog>>magic>>count)&&(magic=="RADIATA_FIELD_EVENTS_V1"||magic=="RADIATA_FIELD_EVENTS_V2")&&count<=1024,"Invalid field event catalog");
         for(unsigned i=0;i<count;++i){
             uint32_t area,door;FieldEvent event;
-            check(bool(catalog>>area>>door>>event.file>>event.script)&&areas_.contains(area)&&door&&
+            check(bool(catalog>>area>>door>>event.file>>event.script)&&
+                  (magic=="RADIATA_FIELD_EVENTS_V1"||(catalog>>event.requiredFlag&&event.requiredFlag&&event.requiredFlag<8000))&&areas_.contains(area)&&door&&
                   event.file&&event.file<=65535&&event.script&&event.script<=65535&&
                   !talk_.gate(area,door)&&events_.emplace(std::make_pair(area,door),event).second,
                   "Invalid or ambiguous field event");
@@ -180,6 +186,8 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
     }
     if(!district){
         earth_.load(assets);
+        transport_.load(assets.resolve("Config/field-transports.txt").path,world);
+        earth_.restoreIntroductions(progress_);
         loadLifts(assets);
         loadLadders(assets);
         std::ifstream obstacles(assets.resolve("Config/escort-obstacles.txt").path);
@@ -224,6 +232,13 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
             areas_.contains(id)&&sites_.emplace(std::make_pair(id,contact),s).second,"Invalid flag binding");
         for(auto n:{"1","2","3"})check(animation_.motionDuration(s.motion+n)&&animation_.motionDuration(s.flag+n),"Missing rest motion");
     }
+    if(district){
+        rest>>std::ws;
+        if(!rest.eof()){
+            check(calendar_.read(rest)&&areas_.contains(calendar_.room),"Invalid room event calendar");
+            calendar_.observe(progress_);
+        }
+    }
     }
     if(!district){
         unsigned count;
@@ -259,7 +274,47 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
                   &&areas_.at(area).mesh.exit(contact)&&g.flag&&g.flag<=65535&&g.selector<=65535&&g.yes&&g.no&&
                   gates_.emplace(std::make_pair(area,contact),g).second,"Invalid road gate");
         }
-        check(!(road>>magic),"Trailing road event data");
+        if(road>>magic){
+            check(magic=="RADIATA_LANDMARKS_V1"&&bool(road>>count)&&count<=1024,"Invalid landmark list");
+            std::set<std::pair<unsigned,unsigned>> seen;
+            while(count--){
+                Landmark p{};unsigned id;
+                check(bool(road>>p.map>>id>>p.model)&&areas_.contains(p.map)&&id&&p.model&&
+                      seen.emplace(p.map,id).second,"Invalid landmark identity");
+                p.actor=world.find("Actor/"+std::to_string(id&65535)+":"+std::to_string(id>>16));
+                for(float& v:p.pose.position)check(bool(road>>v)&&std::isfinite(v),"Invalid landmark location");
+                check(bool(road>>p.pose.yaw)&&std::isfinite(p.pose.yaw),"Invalid landmark angle");
+                landmarks_.push_back(p);
+            }
+            if(road>>magic){
+                check(magic=="RADIATA_ARRIVALS_V1"&&bool(road>>count)&&count<=areas_.size(),"Invalid arrival list");
+                std::set<unsigned> timed;
+                while(count--){
+                    unsigned area,hold,fade;
+                    check(bool(road>>area>>hold>>fade)&&areas_.contains(area)&&timed.insert(area).second&&
+                          hold&&hold<=3600&&fade&&fade<=3600,"Invalid arrival timing");
+                    areas_.at(area).arrivalHold=hold;
+                    areas_.at(area).arrivalFade=fade;
+                    areas_.at(area).scriptedArrival=true;
+                }
+                if(road>>magic){
+                    check(magic=="RADIATA_GATE_GUARDS_V1"&&bool(road>>count)&&count<=gates_.size(),
+                          "Invalid road gate guards");
+                    while(count--){
+                        unsigned area,contact,n;
+                        check(bool(road>>area>>contact>>n)&&n&&n<=64,"Invalid road guard count");
+                        auto gate=gates_.find({area,contact});
+                        check(gate!=gates_.end()&&gate->second.guards.empty(),"Invalid guarded road gate");
+                        while(n--){
+                            unsigned flag,value;
+                            check(bool(road>>flag>>value)&&flag&&flag<=65535&&value<=1&&
+                                  gate->second.guards.emplace(flag,value!=0).second,"Invalid road guard");
+                        }
+                    }
+                    check(!(road>>magic),"Trailing road event data");
+                }
+            }
+        }
         population_.load(assets.resolve(config.parent_path()/(prefix+"encounters.txt")).path,
                          assets.resolve(config.parent_path()/(prefix+"populations.txt")).path,world);
         // Resident presence, pose, animation and held tools remain entirely
@@ -288,9 +343,10 @@ FieldPlayer::FieldPlayer(const AssetProfiles& assets,const std::filesystem::path
         animation.enable(0,i,false);
     animation.selectModel(0,actor_,model_);
     animation.enable(0,actor_,true);
-    enter(map,point,0);
+    enter(map,point,0,placement);
 }
 uint32_t FieldPlayer::denial(uint32_t trigger)const{
+    if(const auto notice=doors_.lockedNotice(map(),trigger))return notice;
     const auto gate=gates_.find({map(),trigger});
     if(gate==gates_.end())return talk_.gate(map(),trigger);
     const auto bit=[&](uint32_t flag){
@@ -308,6 +364,7 @@ uint32_t FieldPlayer::denial(uint32_t trigger)const{
     };
     const auto& g=gate->second;
     if(!active(g.flag))return 0;
+    for(const auto& [flag,required]:g.guards)if(active(flag)!=required)return 0;
     return !g.selector||active(g.selector)?g.yes:g.no;
 }
 void FieldPlayer::loadSupports(const AssetProfiles& assets){
@@ -347,41 +404,78 @@ bool FieldPlayer::startFieldEvent(uint32_t contact){
     speaker_=nullptr;page_=0;pages_=1;doorArmed_=false;
     return true;
 }
-void FieldPlayer::stageCue(uint64_t tick,uint32_t previous){
+void FieldPlayer::stageCue(uint64_t tick,uint32_t previous,const scene::FieldEntry* landing){
     shotStart_=tick;shotStep_=0;shotClose_=0;shotPause_=shotPoll_=UINT64_MAX;
     holdingShot_=closingShot_=false;shotWaits_.clear();
     const auto& before=earth_.stage(previous);
     const auto& after=earth_.stage(cue_);
+    if(!after.empty())transport_.release(animation_,tick);
     if(before.empty()&&after.empty())return;
     const auto* shot=earth_.shot(cue_);
     const auto* last=earth_.shot(previous);
     const bool continuous=shot&&shot->continuous;
+    if(continuous&&!previous&&earth_.scriptedRoom()){
+        // A room activation binds a fresh projector. A focal multiplier
+        // left by a preceding hall cut is not part of the new lens.
+        const auto& world=animation_.scene();
+        const auto eye=world.find("StoryCamera");
+        animation_.cameraFov(tick,eye,world.nodes[area_->camera].fov);
+        animation_.cameraParameter(tick,eye,scene::LensProperty::Zoom,1,0);
+        animation_.cameraParameter(tick,eye,scene::LensProperty::Scale,1,0);
+    }
     const bool relinquish=after.empty()&&last&&last->continuous;
+    if(!continuous)releaseShotFaces();
     const bool fadingOut=relinquish&&earth_.transferring();
-    if(continuous!=bool(last&&last->continuous))animation_.aim().resetRequests();
+    if(continuous!=bool(last&&last->continuous)||(shotAim_&&after.empty())){
+        animation_.aim().resetRequests();shotAim_=false;
+    }
     if(after.empty()){
+        if(!fadingOut&&!shotMasked_.empty())stageCast(tick,{});
+        vibration_.clear();
+        if(shotBackdrop_){
+            animation_.enable(tick,*shotBackdrop_,false);
+            animation_.enable(tick,area_->root,true);
+            shotBackdrop_.reset();
+        }
         // The camera and leader remain at the exit until black. The doorway
         // route can end beyond the floor; never use it as a save position.
         if(!fadingOut)shotCamera_.reset();
         shotFades_.clear();
+        shotDrops_.clear();
+        shotGrounded_.clear();
+        shotTethers_.clear();
+        shotApron_.clear();
+        propTransfers_.clear();
         if(relinquish&&!fadingOut){
             // A same-map handoff should not put the player back on their
             // old entry mark or discard the final scripted facing.
-            const auto p=animation_.localPosition(actor_,tick);
+            // On a skip, never return control at a partially walked path
+            // or in the middle of a stunt. An explicit exit pose (if any)
+            // still overrides the final staged mark in finishCue().
+            const auto p=landing?landing->position:animation_.localPosition(actor_,tick);
             const auto q=animation_.orientation(actor_,tick);
             if(area_->mesh.contains(p)){
                 const auto grounded=area_->mesh.move(p,{});
                 if(std::abs(grounded[1]-p[1])<32.f){
                     pose_.position=grounded;
-                    pose_.yaw=std::atan2(2*(q[0]*q[2]-q[3]*q[1]),1-2*(q[0]*q[0]+q[1]*q[1]));
+                    pose_.yaw=landing?landing->yaw:std::atan2(2*(q[0]*q[2]-q[3]*q[1]),1-2*(q[0]*q[0]+q[1]*q[1]));
                 }
             }
         }
+        // Release riders before removing their parent. A later map may
+        // reuse the same actor root as a pedestrian or a scheduled NPC.
+        for(const auto& [id,pose]:before){
+            const auto root=animation_.scene().find("Actor/"+std::to_string(id)+":0");
+            const auto parent=animation_.attachmentParent(root,tick);
+            if(parent>=0&&shotProps_.contains(size_t(parent)))animation_.attach(tick,root,{},false);
+        }
         for(const auto root:shotProps_){
+            if(!animation_.waypointsComplete(root))animation_.stopWaypoints(tick,root);
             if(animation_.attachmentParent(root,tick)>=0)animation_.attach(tick,root,{},false);
             animation_.unloadActor(tick,root);
         }
         shotProps_.clear();
+        if(relinquish)animation_.enable(tick,actor_,true);
         if(shotPlayerMotion_){
             action_="idle";animation_.requestMotionState(tick,graph_,{action_,true});
             shotPlayerMotion_=false;
@@ -402,7 +496,16 @@ void FieldPlayer::stageCue(uint64_t tick,uint32_t previous){
         if(!before.contains(id)){
             const auto& actor=partyPortraits_.at(root);
             animation_.selectModel(tick,root,actor.model);
-            animation_.enable(tick,root,true);
+            // The blocking table reserves roots for the whole shot. A
+            // delayed appearance is not permission to draw at its final
+            // mark while the preceding rail is still running.
+            bool visible=true;
+            if(continuous)for(const auto& a:shot->start){
+                if(a.actor!=id||a.kind!=EarthStory::StageAction::Visible)continue;
+                visible=!a.replace||a.at==0;
+                break;
+            }
+            animation_.enable(tick,root,visible);
             animation_.requestMotionState(tick,actor.motion,{"idle",true});
         }
         animation_.position(tick,root,pose.position);
@@ -416,15 +519,81 @@ void FieldPlayer::stageCue(uint64_t tick,uint32_t previous){
     }
     stageTick(tick);
 }
+void FieldPlayer::stageCast(uint64_t tick,const std::vector<uint32_t>& permitted){
+    // EVD 39 only borrows visibility. Never restart a shift or enable a
+    // resident that was absent before the cut. Population is already paused
+    // by stagedScene(); equipped children inherit the owning root's gate.
+    const auto& world=animation_.scene();
+    std::set<std::string> allowed;
+    for(auto id:permitted)
+        allowed.insert("Actor/"+std::to_string(id&65535)+":"+std::to_string(id>>16));
+    std::erase_if(shotMasked_,[&](size_t root){
+        if(!allowed.empty()&&!allowed.contains(world.nodes[root].name))return false;
+        animation_.enable(tick,root,true);
+        return true;
+    });
+    if(allowed.empty())return;
+    const auto frame=animation_.evaluate(tick);
+    for(const auto& range:portraitRoots_){
+        const auto root=range.first;
+        const auto& name=world.nodes[root].name;
+        if(!frame.nodes[root].visible||allowed.contains(name))continue;
+        // Particle actors are controlled by the effects script. Children of a
+        // character bone follow their parent, unlike actors seated on scenery.
+        const auto id=std::stoul(name.substr(6));
+        if(id>=4001&&id<=4299)continue;
+        const auto parent=animation_.attachmentParent(root,tick);
+        if(parent>=0&&world.nodes[parent].name.starts_with("Actor/"))continue;
+        animation_.enable(tick,root,false);
+        shotMasked_.insert(root);
+    }
+}
+void FieldPlayer::releaseShotFaces(){
+    // Stage actions survive dialogue boundaries. Do not leave an expression,
+    // tracked glance or held eyelid on a model reused after a skip or exit.
+    for(const auto model:shotFaces_){
+        const auto& key=animation_.scene().nodes[model].name;
+        faces_.resumeEyes(key);
+        faces_.eyes(key,0,0,0);
+        faces_.endSpeech(key);
+        faces_.request(key,0,7,22);
+    }
+    shotFaces_.clear();
+}
 void FieldPlayer::stageAction(uint64_t tick,const EarthStory::StageAction& a){
     using A=EarthStory::StageAction;
     const auto& world=animation_.scene();
     auto move=[&](size_t node){
-        if(a.duration)animation_.positionCurve(tick,node,animation_.localPosition(node,tick),a.b,a.duration);
+        if(a.linear)animation_.positionKeys(tick,node,{{a.duration,a.b,{},{}}},true,scene::PathTangents::Linear);
+        else if(a.duration)animation_.positionCurve(tick,node,animation_.localPosition(node,tick),a.b,a.duration);
         else animation_.position(tick,node,a.b);
     };
     switch(a.kind){
+    case A::CastList:
+        // A release immediately before the map switch is behind black on
+        // disc. The field renders its fade after the last acknowledgement,
+        // so retain that mask until stageCue/enter perform the handoff.
+        if(!a.cast.empty()||!shotClose_||a.at!=earth_.shot(cue_)->tail)
+            stageCast(tick,a.cast);
+        return;
     case A::Audio:shotAudio_.push_back(a.audio);return;
+    case A::Screen:shotScreen_=ScreenFade{a.duration,a.replace};return;
+    case A::Shake:vibration_.start(tick,a.vibration);return;
+    case A::ShakeClear:vibration_.clear(a.vibration.mask);return;
+    case A::CameraStop:animation_.resetCameraMovement(tick,world.find("StoryCamera"));return;
+    case A::Apron:
+        check(a.model==map(),"Cinematic entrance surface belongs to another map");
+        shotApron_=a.apron;
+        return;
+    case A::Backdrop:
+        if(shotBackdrop_)animation_.enable(tick,*shotBackdrop_,false);
+        animation_.enable(tick,area_->root,false);
+        shotBackdrop_=world.find("Map/"+std::to_string(a.model));
+        animation_.enable(tick,*shotBackdrop_,true);
+        return;
+    case A::Eye:
+        shotCamera_=world.find("StoryCamera");
+        animation_.positionCurve(tick,*shotCamera_,a.a,a.b,a.duration);return;
     case A::Wall:animation_.enable(tick,world.find(a.path),a.replace,true);return;
     case A::Lens:
         animation_.cameraParameter(tick,world.find("StoryCamera"),scene::LensProperty(a.model),a.a[0],a.a[1],
@@ -456,11 +625,52 @@ void FieldPlayer::stageAction(uint64_t tick,const EarthStory::StageAction& a){
         }
         animation_.enable(tick,node,true);
         break;
-    case A::Place:move(node);break;
-    case A::Rotate:animation_.rotation(tick,node,a.a);break;
-    case A::Head:case A::Face:{
+    case A::Place:
+        if(auto i=shotDrops_.find(node);i!=shotDrops_.end()){
+            auto& drop=i->second;
+            if(drop.tick==tick&&a.duration>0&&a.b[1]>animation_.localPosition(node,tick)[1]){
+                drop.floor=a.b[1];drop.duration=a.duration;
+                const auto prefix=world.nodes[node].name+"/";
+                for(size_t n=0;n<world.nodes.size();++n)
+                    if(n==node||world.nodes[n].name.starts_with(prefix))drop.nodes.push_back(n);
+            }else shotDrops_.erase(i);
+        }
+        // As for ScriptOp::Position, an instantaneous cut moves both
+        // dynamics samples along with the actor. Child offsets and paths
+        // aren't world-space jumps and must keep their normal simulation.
+        if(placedRoot_&&!a.duration&&!a.linear&&animation_.attachmentParent(node,tick)<0){
+            const auto old=animation_.localPosition(node,tick);
+            placedRoot_(node,{a.b[0]-old[0],a.b[1]-old[1],a.b[2]-old[2]});
+        }
+        move(node);break;
+    case A::Rotate:
+        // Field stage tables retain the disc's 0x2d body angles. As in
+        // native_aim.command for story bytecode, native roll has the opposite
+        // sign. Convert before parenting so detach inherits the same pose.
+        animation_.rotation(tick,node,{a.a[0],a.a[1],-a.a[2]});
+        break;
+    case A::Visible:animation_.enable(tick,node,a.replace);break;
+    case A::TurnTo:
+        animation_.turnTo(tick,node,world.find("Actor/"+std::to_string(a.model)+":0"),0,a.speed,a.blend,
+                          a.duration==65535?-1:a.duration);
+        break;
+    case A::Expression:case A::EyeTarget:case A::EyeTrack:case A::EyeResume:{
+        const auto& key=world.nodes[node].name;
+        shotFaces_.insert(animation_.poseOwner(node));
+        if(a.kind==A::Expression)faces_.request(key,a.facial.preset,a.facial.blink,a.facial.mouth,a.speed*.5f);
+        else if(a.kind==A::EyeTarget)faces_.eyes(key,a.a[0],a.a[1],a.speed);
+        else if(a.kind==A::EyeTrack)faces_.trackEyes(key);
+        else faces_.resumeEyes(key);
+        break;
+    }
+    case A::Head:case A::Face:case A::Gaze:{
+        shotAim_=true;
         scene::AimRequest r;
-        if(a.kind==A::Face){
+        if(a.kind==A::Gaze){
+            r.smooth=a.replace;
+            r.duration=a.duration==65535?-1:a.duration;
+        }
+        if(a.kind==A::Face||(a.kind==A::Gaze&&a.model)){
             r.kind=scene::AimKind::Node;
             auto target=world.find("Actor/"+std::to_string(a.model)+":0");
             r.target=animation_.aim().lookNode(animation_.poseOwner(target));
@@ -474,17 +684,67 @@ void FieldPlayer::stageAction(uint64_t tick,const EarthStory::StageAction& a){
     case A::Turn:
         animation_.turn(tick,node,a.a,a.speed,a.blend);
         break;
+    case A::MovePoint:{
+        // SC28 explicit point speed is independent of root motion, with no
+        // heading write or gait request. Capture the live mark at launch.
+        const auto from=animation_.localPosition(node,tick);
+        const float span=std::hypot(planar(from,a.b),from[1]-a.b[1])/a.speed;
+        if(span>0)animation_.positionKeys(tick,node,{{span,a.b,{},{}}},true,scene::PathTangents::Linear);
+        else animation_.position(tick,node,a.b);
+        break;
+    }
+    case A::Floor:
+        if(a.replace)shotGrounded_.insert(node);
+        else shotGrounded_.erase(node);
+        break;
+    case A::Tether:{
+        const auto lead=world.find("Actor/"+std::to_string(a.model&65535)+":"+std::to_string(a.model>>16));
+        shotTethers_[node]={lead,a.scale,a.speed,a.turn};
+        break;
+    }
     case A::Route:
         if(node==actor_)shotPlayerMotion_=true;
         animation_.prepareWaypoints(tick,a.path);
         animation_.startWaypoints(tick,node);
         break;
-    case A::State:
-        if(node==actor_)shotPlayerMotion_=true;
-        animation_.requestMotionState(tick,a.path,{a.model==3?"walk":"idle",a.replace,a.travel,a.turn});
+    case A::StopRoute:
+        // The next pose can be set on this same tick. Stop the follower
+        // before replacing its motion, or it will keep writing the root.
+        animation_.stopWaypoints(tick,node);
         break;
-    case A::Attach:animation_.attach(tick,node,world.find(a.path),false);break;
-    case A::Detach:animation_.attach(tick,node,{},true);break;
+    case A::State:case A::StateBlend:{
+        if(node==actor_)shotPlayerMotion_=true;
+        scene::MotionStateRequest request{a.model==3?"walk":"idle",a.replace,a.travel,a.turn};
+        if(a.kind==A::StateBlend)request.blend=a.blend;
+        animation_.requestMotionState(tick,a.path,request);
+        break;
+    }
+    case A::Attach:{
+        shotDrops_.erase(node);
+        const int previous=animation_.attachmentParent(node,tick);
+        const auto next=world.find(a.path);
+        if(previous>=0&&size_t(previous)!=next&&shotProps_.contains(node)){
+            // EVD replaces the parent and local grip in one tick. Capture
+            // the outgoing pose before either changes. Initial pickups and
+            // detach/drop commands are not hand-to-hand transfers.
+            auto frame=animation_.evaluate(tick);
+            blendPropTransfers(frame,tick);
+            propTransfers_.erase(node);
+            if(frame.nodes.at(node).visible){
+                PropTransfer swap{tick,frame.hierarchy.at(node),{node}};
+                const auto prefix=world.nodes[node].name+"/";
+                for(size_t n=0;n<world.nodes.size();++n)
+                    if(world.nodes[n].name.starts_with(prefix))swap.nodes.push_back(n);
+                propTransfers_.emplace(node,std::move(swap));
+            }
+        }
+        animation_.attach(tick,node,next,false);break;
+    }
+    case A::Detach:
+        propTransfers_.erase(node);
+        if(shotProps_.contains(node)&&animation_.attachmentParent(node,tick)>=0)
+            shotDrops_[node]=ShotDrop{tick};
+        animation_.attach(tick,node,{},true);break;
     case A::Fade:shotFades_[node]={tick,a.first,a.last,a.duration};break;
     case A::Grow:animation_.scaleCurve(tick,node,a.a,a.b,a.duration);break;
     case A::Wait:shotWaits_.insert(node);break;
@@ -500,9 +760,68 @@ void FieldPlayer::stageAction(uint64_t tick,const EarthStory::StageAction& a){
     default:throw std::runtime_error("Unsupported field shot command");
     }
 }
+void FieldPlayer::advanceShotMovement(uint64_t tick){
+    // The source tests background contact after root motion. Use the current
+    // surface on slopes, without changing XZ or triggering field contacts.
+    auto floor=[&](size_t node,scene::Vec3 p){
+        if(shotBackdrop_||!shotGrounded_.contains(node))return p;
+        if(area_->mesh.contains(p)){
+            const auto y=area_->mesh.move(p,{})[1];
+            if(std::abs(y-p[1])<32.f)p[1]=y;
+        }else{
+            // SC2F can follow RLF support outside the player perimeter.
+            // Restrict those extra triangles to a single cinematic only.
+            auto edge=[&](scene::Vec3 a,scene::Vec3 b){
+                return (b[0]-a[0])*(p[2]-a[2])-(b[2]-a[2])*(p[0]-a[0]);
+            };
+            float nearest=32.f,height=p[1];
+            for(const auto& [a,b,c]:shotApron_){
+                const float u=edge(b,c),v=edge(c,a),w=edge(a,b);
+                if(u<0||v<0||w<0||u+v+w<1e-5f)continue;
+                const float y=(u*a[1]+v*b[1]+w*c[1])/(u+v+w);
+                if(const float delta=std::abs(y-p[1]);delta<nearest){nearest=delta;height=y;}
+            }
+            p[1]=height;
+        }
+        return p;
+    };
+    for(const auto node:shotGrounded_){
+        if(shotTethers_.contains(node)||animation_.attachmentParent(node,tick)>=0)continue;
+        const auto original=animation_.localPosition(node,tick);
+        const auto p=floor(node,original);
+        if(original!=p)animation_.position(tick,node,p);
+    }
+    for(const auto& [node,line]:shotTethers_){
+        // SC2A connects two roots, not a rigid parent transform. In radius
+        // mode a reversing lead can leave slack, and in follow mode a rate
+        // applies once per frame, even during dialogue and camera waits.
+        const auto target=animation_.localPosition(line.lead,tick);
+        const auto original=animation_.localPosition(node,tick);
+        const float length=std::hypot(planar(target,original),target[1]-original[1]);
+        if(length<1e-5f)continue;
+        const float radius=line.pullOnly?std::min(line.radius,length):line.radius;
+        const float step=(1-radius/length)*line.gain;
+        scene::Vec3 p=original;
+        for(size_t i=0;i<3;++i)p[i]+=(target[i]-p[i])*step;
+        p=floor(node,p);
+        if(original!=p)animation_.position(tick,node,p);
+        if(line.pullOnly){
+            const float yaw=std::atan2(target[0]-p[0],target[2]-p[2]);
+            const float pitch=std::atan2(p[1]-target[1],planar(target,p));
+            animation_.rotation(tick,node,{pitch,yaw,0});
+        }
+    }
+}
 void FieldPlayer::stageTick(uint64_t tick,bool textClosed){
     const auto* shot=earth_.shot(cue_);
     if(!shot)return;
+    std::erase_if(propTransfers_,[&](const auto& pair){
+        return tick>=pair.second.tick+PropTransfer::duration;
+    });
+    std::erase_if(shotDrops_,[&](const auto& pair){
+        const auto& [node,drop]=pair;
+        return tick>drop.tick+drop.duration&&animation_.turnComplete(node);
+    });
     // An EVD wait suspends script time, not motion time. Test the owning
     // controller once per simulation tick, even if Confirm is pressed too.
     if(tick==shotPause_)return;
@@ -521,6 +840,13 @@ void FieldPlayer::stageTick(uint64_t tick,bool textClosed){
                     break;
                 }
                 shotPoll_=UINT64_MAX;
+            }else if(a.kind==A::WaitCamera){
+                const auto& world=animation_.scene();
+                if(!animation_.positionComplete(world.find("StoryCamera"),tick)||
+                   !animation_.positionComplete(world.find("StoryAim"),tick)){
+                    ++start;shotPause_=tick;
+                    break;
+                }
             }else if(a.kind==A::WaitMotion||a.kind==A::WaitTurn||a.kind==A::WaitPath){
                 const auto node=animation_.scene().find("Actor/"+std::to_string(a.actor)+":0");
                 if(!(a.kind==A::WaitMotion?animation_.eventMotionReady(node,tick):
@@ -531,10 +857,9 @@ void FieldPlayer::stageTick(uint64_t tick,bool textClosed){
             }else stageAction(tick,a);
             ++shotStep_;
         }
-        if(shot->continuous){
-            if(tick%300==0)animation_.aim().trimFieldHistory();
-            animation_.updateAim(tick);
-        }
+        // StoryScene updates head tracking once, after the tick's root
+        // motion has advanced. Continuous shots need no work until a gaze.
+        if(shotAim_&&tick%300==0)animation_.aim().trimFieldHistory();
         return shotPause_!=tick;
     };
     const auto elapsed=tick-shotStart_;
@@ -561,10 +886,60 @@ void FieldPlayer::stageTick(uint64_t tick,bool textClosed){
         else ++i;
     }
 }
-void FieldPlayer::finishCue(uint64_t tick){
+void FieldPlayer::skipScene(uint64_t tick){
+    // Collapse only persistent commands from the remaining, selected
+    // branch. Do not play skipped sounds, clips, dialogue or camera moves.
+    // A stage can carry its score over a map change (the pub, for example).
+    using A=EarthStory::StageAction;
+    using S=EarthStory::StageAudio;
+    std::map<uint32_t,S> score;
+    bool resume=false;
+    std::optional<scene::FieldEntry> landing;
+    const auto* opening=earth_.shot(cue_);
+    const bool foreignSet=shotBackdrop_.has_value();
+    std::optional<float> yaw;
+    earth_.seekEnd(cue_,progress_,[&](uint32_t cue){
+        const auto& stage=earth_.stage(cue);
+        if(!stage.empty()&&!foreignSet)landing=stage.at(1);
+        const auto* shot=earth_.shot(cue);
+        if(!shot)return;
+        // Staged snapshots contain absolute marks, not animated turns.
+        // Include the entire current shot here: a turn may already be
+        // underway when the prompt opens, or have completed before it.
+        for(const auto* list:{&shot->start,&shot->close})
+            for(const auto& a:*list)if(a.actor==1){
+                if(a.kind==A::Rotate||a.kind==A::Turn)yaw=a.a[1];
+                if(a.kind==A::Route||a.kind==A::TurnTo)yaw.reset();
+            }
+        auto pending=[&](const auto& actions,size_t first){
+            for(size_t i=first;i<actions.size();++i){
+                const auto& a=actions[i];
+                if(a.kind==A::Wall)stageAction(tick,a);
+                if(a.kind!=A::Audio||a.audio.op==S::Effect)continue;
+                if(a.audio.op==S::ResumeField)resume=true;
+                else{
+                    if(a.audio.op==S::Music)resume=false;
+                    score[a.audio.source]=a.audio;
+                }
+            }
+        };
+        if(cue!=cue_||!shotClose_)pending(shot->start,cue==cue_?shotStep_:0);
+        pending(shot->close,cue==cue_&&shotClose_?shotStep_:0);
+    });
+    for(const auto& [_,audio]:score)shotAudio_.push_back(audio);
+    if(resume)shotAudio_.push_back({S::ResumeField});
+    shotScreen_.reset();
+    page_=0;pages_=1;
+    // A borrowed map is scenery only. Never ground an actor using those
+    // coordinates on the live map, even if their X/Z happen to overlap.
+    if(foreignSet&&opening&&opening->continuous)landing=pose_;
+    else if(landing&&yaw)landing->yaw=*yaw;
+    finishCue(tick,landing?&*landing:nullptr);
+}
+void FieldPlayer::finishCue(uint64_t tick,const scene::FieldEntry* landing){
     const auto previous=cue_;
     cue_=earth_.advance(progress_);
-    stageCue(tick,previous);
+    stageCue(tick,previous,landing);
     if(earth_.battle()){
         encounter_=earth_.battle();
         speaker_=nullptr;
@@ -576,6 +951,14 @@ void FieldPlayer::finishCue(uint64_t tick){
         rewardAge_=rewardDelay_=0;
     }
     if(auto destination=earth_.takeTransfer()){
+        if(earth_.takeWake()){
+            // The party notice belongs to the outgoing event. Defer the
+            // bundle switch until both the notice and roster change finish.
+            check(!cue_&&!doors_.waitingForReply(),"Invalid overnight transfer");
+            nextField_=destination;
+            transferAt_=tick+12;
+            return;
+        }
         check(!cue_&&areas_.contains(destination->map),"Invalid story exit");
         if(doors_.waitingForReply()){
             // The event owns the original transfer, but it still has a
@@ -589,6 +972,7 @@ void FieldPlayer::finishCue(uint64_t tick){
         }
     }
     if(auto point=earth_.takePose()){place(tick,*point);rail(tick);}
+    if(!stagedScene()&&!pending_&&!encounter_)transport_.sync(animation_,tick,map(),progress_);
 }
 void FieldPlayer::updateObstacles(uint64_t tick,bool force){
     for(auto& obstacle:area_->obstacles){
@@ -598,7 +982,15 @@ void FieldPlayer::updateObstacles(uint64_t tick,bool force){
         obstacle.closed=closed;
     }
 }
-void FieldPlayer::enter(uint32_t id,uint32_t point,uint64_t tick){
+void FieldPlayer::enter(uint32_t id,uint32_t point,uint64_t tick,std::optional<EventPlacement> placement){
+    shotGrounded_.clear();
+    shotTethers_.clear();
+    shotApron_.clear();
+    releaseShotFaces();
+    if(!shotMasked_.empty())stageCast(tick,{});
+    transport_.release(animation_,tick);
+    vibration_.clear();
+    if(shotAim_){animation_.aim().resetRequests();shotAim_=false;}
     challenges_.reset();
     speaker_=nullptr;
     shotCamera_.reset();
@@ -607,7 +999,13 @@ void FieldPlayer::enter(uint32_t id,uint32_t point,uint64_t tick){
     kick_.reset();
     kick_.restore(animation_,tick,id,progress_.claimed);
     rewardDelay_=rewardAge_=0;
-    pose_=area_->mesh.entry(point);
+    // Bind residents, doors and the rail at the landing, before tick zero.
+    // The arrival marker is still validated and carried in future saves.
+    if(placement){
+        area_->mesh.marker(point);
+        check(area_->mesh.contains(placement->pose.position),"Event exits outside field");
+        pose_=placement->pose;
+    }else pose_=area_->mesh.entry(point);
     enterLift(tick);
     ladder_=nullptr;
     const auto& scene=animation_.scene();
@@ -617,6 +1015,13 @@ void FieldPlayer::enter(uint32_t id,uint32_t point,uint64_t tick){
     }
     for(auto n:area_->hidden)animation_.enable(tick,n,false,true);
     updateObstacles(tick,true);
+    for(const auto& p:landmarks_)animation_.enable(tick,p.actor,false);
+    for(const auto& p:landmarks_)if(p.map==id){
+        animation_.selectModel(tick,p.actor,p.model);
+        animation_.position(tick,p.actor,p.pose.position);
+        animation_.rotation(tick,p.actor,{0,p.pose.yaw,0});
+        animation_.enable(tick,p.actor,true);
+    }
     litFlag_=nullptr;
     for(const auto& [key,site]:sites_)if(site.model)animation_.enable(tick,site.owner,false);
     for(const auto& [key,site]:sites_)if(site.model&&key.first==id){
@@ -655,15 +1060,12 @@ void FieldPlayer::enter(uint32_t id,uint32_t point,uint64_t tick){
     rail(tick);
     doorArmed_=!area_->mesh.exit(area_->mesh.trigger(pose_.position));
     arrived_=tick;++visits_;arrivalClockHoldUntil_=0;
-    if(startFieldEvent(0))stageCue(tick,0);
+    if(!placement||!placement->sameMap){
+        if(startFieldEvent(0))stageCue(tick,0);
+        else if(visits_>1)calendarEvent(tick,FieldCalendar::Source::Arrival);
+    }
+    if(!stagedScene())transport_.sync(animation_,tick,id,progress_);
     std::cout<<"field_enter map="<<id<<" point="<<point<<" tick="<<tick<<" x="<<pose_.position[0]<<" z="<<pose_.position[2]<<" camera="<<area_->camera<<" rail="<<bool(area_->aimKeys)<<'\n';
-}
-void FieldPlayer::placeFromEvent(const std::array<float,4>& placement){
-    scene::FieldEntry p{{placement[0],placement[1],placement[2]},placement[3]};
-    check(area_->mesh.contains(p.position),"Event exits outside field");
-    place(0,p);rail(0);
-    doors_.automatic(animation_,0,area_->mesh,p.position,progress_,true);
-    doorArmed_=!area_->mesh.exit(area_->mesh.trigger(p.position));
 }
 namespace {
 // The field camera tracks the actor's root, not a point on one world
@@ -804,11 +1206,170 @@ void FieldPlayer::rail(double at,bool follow){
     if(area_->occlusion&&(!area_->occlusion->ticks()||a.aimKeys))
         area_->occlusion->step(animation_.evaluate(at),scene::sourceCameraWorld(eye,aim));
 }
-float FieldPlayer::fieldNear(const scene::Frame&)const{
-    if(shotCamera_)return animation_.scene().nodes.at(*shotCamera_).nearPlane;
+float cinematicNear(const scene::Scene& scene,const scene::Frame& frame,size_t camera,size_t root){
+    // Event viewport is 576 source units wide. Projector distance
+    // divided by 16 is independent of the PC window resolution.
+    float nearZ=18.f/std::tan(frame.cameraFov.at(camera)*.5f);
+    // A room can be exported as a single draw. For a close wall
+    // crossing, clip through its front surface rather than hiding the
+    // draw (which would also remove the wall behind the actors).
+    using namespace DirectX;
+    auto point=[&](size_t n){const auto& m=frame.nodes[n].world;return XMVectorSet(m[12],m[13],m[14],1);};
+    const auto eye=point(camera),aim=point(scene.nodes[camera].cameraTarget);
+    const float reach=XMVectorGetX(XMVector3Length(aim-eye));
+    const float limit=std::min(reach*.62f,nearZ*1.8f);
+    if(limit<=nearZ)return nearZ;
+    for(size_t i=root+1;i<scene.nodes.size()&&scene.nodes[i].parent>=0;++i){
+        const auto& node=scene.nodes[i];
+        if(!frame.nodes[i].visible||node.mesh<0)continue;
+        const auto& mesh=scene.meshes[node.mesh];
+        if(!mesh.bones.empty())continue;
+        const auto world=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.nodes[i].world.data()));
+        if(std::abs(XMVectorGetX(XMMatrixDeterminant(world)))<1e-10f)continue;
+        const auto inv=XMMatrixInverse(nullptr,world);
+        const auto from=XMVector3TransformCoord(eye,inv);
+        const auto to=XMVector3TransformCoord(aim,inv);
+        const auto direction=XMVector3Normalize(to-from);
+        const float scale=reach/XMVectorGetX(XMVector3Length(to-from));
+        auto vertex=[&](size_t j){const auto& v=mesh.vertices[mesh.indices[j]].position;return XMVectorSet(v[0],v[1],v[2],1);};
+        for(size_t j=0;j+2<mesh.indices.size();j+=3){
+            const auto a=vertex(j),b=vertex(j+1),c=vertex(j+2);
+            float t;
+            if(!TriangleTests::Intersects(from,direction,a,b,c,t)||t*scale>=limit)continue;
+            const auto normal=XMVector3Normalize(XMVector3Cross(XMVector3TransformNormal(b-a,world),XMVector3TransformNormal(c-a,world)));
+            if(std::abs(XMVectorGetY(normal))<.6f)nearZ=std::max(nearZ,t*scale+2.f);
+        }
+    }
+    return nearZ;
+}
+float FieldPlayer::fieldNear(const scene::Frame& frame)const{
+    if(shotCamera_&&earth_.scriptedRoom()&&!frame.cameraFov.empty()){
+        return cinematicNear(animation_.scene(),frame,*shotCamera_,area_->root);
+    }
+    if(shotCamera_)return authoredShotNear_;
     return transition_.ticks?transition_.current.nearPlane:area_->authoredNear;
 }
+// A prop released into a downward placement can finish turning after the
+// pivot reaches its destination. Support the lowest visible rim in Y-down
+// space without changing either EVD curve, the hand pose or the shot clock.
+void FieldPlayer::supportDroppedProps(scene::Frame& frame)const{
+    for(const auto& [root,drop]:shotDrops_){
+        if(drop.nodes.empty()||!frame.nodes[root].visible)continue;
+        const auto& scene=animation_.scene();
+        float lift=0;
+        for(auto n:drop.nodes){
+            const auto mesh=scene.nodes[n].mesh;
+            if(mesh<0||!frame.nodes[n].visible)continue;
+            const auto& m=frame.nodes[n].world;
+            for(const auto& v:scene.meshes[mesh].vertices){
+                const auto& a=v.position;
+                lift=std::max(lift,a[0]*m[1]+a[1]*m[5]+a[2]*m[9]+m[13]-drop.floor);
+            }
+        }
+        if(lift>0)for(auto n:drop.nodes){
+            frame.nodes[n].world[13]-=lift;
+            frame.hierarchy[n][13]-=lift;
+        }
+    }
+}
+void FieldPlayer::blendPropTransfers(scene::Frame& frame,double tick)const{
+    using namespace DirectX;
+    // Render-only: keep ownership, event polling and the sound on the
+    // authored tick. Ease to the live receiving socket, not a frozen target.
+    auto read=[](const scene::Matrix& m){
+        return XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(m.data()));
+    };
+    for(const auto& [root,swap]:propTransfers_){
+        const float u=float((tick-swap.tick)/PropTransfer::duration);
+        if(u<0||u>=1||!frame.nodes.at(root).visible)continue;
+        const auto from=read(swap.outgoing),to=read(frame.hierarchy.at(root));
+        XMVECTOR s0,q0,p0,s1,q1,p1;
+        if(!XMMatrixDecompose(&s0,&q0,&p0,from)||!XMMatrixDecompose(&s1,&q1,&p1,to)||
+           std::abs(XMVectorGetX(XMMatrixDeterminant(to)))<1e-8f)continue;
+        const float weight=u*u*(3-2*u);
+        const auto pose=XMMatrixAffineTransformation(XMVectorLerp(s0,s1,weight),XMVectorZero(),
+                            XMQuaternionSlerp(q0,q1,weight),XMVectorLerp(p0,p1,weight));
+        const auto delta=XMMatrixInverse(nullptr,to)*pose;
+        auto apply=[&](scene::Matrix& m){
+            XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(m.data()),read(m)*delta);
+        };
+        for(auto n:swap.nodes){
+            apply(frame.nodes[n].world);
+            apply(frame.hierarchy[n]);
+        }
+    }
+}
+void FieldPlayer::applyCameraVibration(scene::Frame& frame,double tick)const{
+    // Add offsets to a render copy after evaluating the authored tracks.
+    // Drawing twice, pausing or crossing a cut must not advance the phase.
+    const auto offsets=vibration_.sample(tick);
+    if(!offsets.active)return;
+    const auto eye=camera();
+    auto translate=[&](size_t n,const scene::Vec3& d){
+        for(unsigned axis=0;axis<3;++axis){
+            frame.nodes.at(n).world[12+axis]+=d[axis];
+            frame.hierarchy.at(n)[12+axis]+=d[axis];
+        }
+    };
+    translate(eye,offsets.eye);
+    translate(animation_.scene().nodes.at(eye).cameraTarget,offsets.target);
+}
 void FieldPlayer::applyFacing(scene::Frame& frame)const{
+    if(shotCamera_&&(area_->scriptedArrival||earth_.scriptedRoom())&&stagedScene()){
+        // A reverse angle may put the eye behind a gate panel. Remove
+        // obstructing map draws for this frame only, not the whole map
+        // or the cast. Test in mesh space so this works on moving doors.
+        using namespace DirectX;
+        const auto& scene=animation_.scene();
+        auto point=[&](size_t node){
+            const auto& p=frame.nodes.at(node).world;
+            return XMVectorSet(p[12],p[13],p[14],1);
+        };
+        const auto eye=point(*shotCamera_),aim=point(scene.nodes[*shotCamera_].cameraTarget);
+        const auto reach=XMVectorGetX(XMVector3Length(aim-eye));
+        if(earth_.scriptedRoom()){
+            const float plane=18.f/std::tan(frame.cameraFov.at(*shotCamera_)*.5f);
+            const auto axis=XMVector3Normalize(aim-eye);
+            // A close foreground actor intersecting the projector must
+            // not leave a disembodied patch of armour over a reverse shot.
+            // Keep the rig live (including any hand attachment).
+            for(auto [root,end]:portraitRoots_){
+                if(!frame.nodes[root].visible||!partyPortraits_.contains(root))continue;
+                const auto d=point(root)-eye;
+                const float depth=XMVectorGetX(XMVector3Dot(axis,d));
+                const float x=XMVectorGetX(d),z=XMVectorGetZ(d);
+                if(reach<=plane*3||depth>=plane*2||x*x+z*z>=plane*plane*4)continue;
+                for(size_t n=root;n<end;++n)frame.nodes[n].visible=false;
+            }
+        }
+        if(area_->scriptedArrival&&reach>100.f)for(size_t i=0;i<scene.nodes.size();++i){
+            const auto& node=scene.nodes[i];
+            if(!frame.nodes[i].visible||node.mesh<0||!node.name.starts_with("Map/"))continue;
+            const auto& mesh=scene.meshes[node.mesh];
+            if(!mesh.bones.empty())continue;
+            const auto world=XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.nodes[i].world.data()));
+            if(std::abs(XMVectorGetX(XMMatrixDeterminant(world)))<1e-10f)continue;
+            const auto inv=XMMatrixInverse(nullptr,world);
+            const auto from=XMVector3TransformCoord(eye,inv),target=XMVector3TransformCoord(aim,inv);
+            const auto ray=XMVector3Normalize(target-from);
+            const float length=XMVectorGetX(XMVector3Length(target-from));
+            auto vertex=[&](size_t j){
+                const auto& p=mesh.vertices[mesh.indices[j]].position;
+                return XMVectorSet(p[0],p[1],p[2],1);
+            };
+            for(size_t j=0;j+2<mesh.indices.size();j+=3){
+                const auto a=vertex(j),b=vertex(j+1),c=vertex(j+2);
+                float hit;
+                if(!TriangleTests::Intersects(from,ray,a,b,c,hit)||hit>=.85f*length)continue;
+                const auto normal=XMVector3Normalize(XMVector3Cross(
+                    XMVector3TransformNormal(b-a,world),XMVector3TransformNormal(c-a,world)));
+                if(std::abs(XMVectorGetY(normal))>.6f)continue;
+                if(frame.geometryOpacity.empty())frame.geometryOpacity.assign(frame.nodes.size(),1);
+                frame.geometryOpacity[i]=0;
+                break;
+            }
+        }
+    }
     if(area_->occlusion){
         if(frame.geometryOpacity.empty())frame.geometryOpacity.assign(frame.nodes.size(),1);
         const auto& opacity=area_->occlusion->opacities();
@@ -860,7 +1421,7 @@ void FieldPlayer::place(uint64_t tick,scene::FieldEntry pose){
 }
 void FieldPlayer::restore(const FieldSave& s){
     check(s.map==map()&&entry_==s.point&&area_->mesh.contains(s.pose.position)&&
-        sites_.contains({s.map,area_->mesh.trigger(s.pose.position)}),"Unavailable field save location");
+        sites_.contains({s.map,area_->mesh.interaction(s.pose.position)}),"Unavailable field save location");
     // beginField already constructed us with this journal. enter() may have
     // initialized newly discovered spawn pools for a legacy save; restoring
     // its original counters again would discard those seeds and exclusions.
@@ -885,7 +1446,9 @@ void FieldPlayer::leaveFlag(bool rest){
 }
 void FieldPlayer::updateFlag(uint64_t tick){
     if(sites_.empty())return;
-    const auto site=sites_.find({map(),area_->mesh.trigger(pose_.position)});
+    // A save flag is a Confirm task. On Fort Helencia's approach, a wider
+    // camera region precedes and fully covers the flag's activation area.
+    const auto site=sites_.find({map(),area_->mesh.interaction(pose_.position)});
     const RestSite* next=site==sites_.end()?nullptr:&site->second;
     scene::MotionRequest loop;loop.repeats=-1;
     if(next!=litFlag_){
@@ -1077,6 +1640,30 @@ bool FieldPlayer::walkTo(uint64_t tick,const scene::FieldEntry& target){
     place(tick,{{p[0]+dx*walk_/distance,t[1],p[2]+dz*walk_/distance},std::atan2(dx,dz)});
     return false;
 }
+bool FieldPlayer::calendarEvent(uint64_t tick,FieldCalendar::Source source){
+    if(!calendar_.dispatch(progress_,map(),source))return false;
+    event_=FieldEvent{calendar_.file,calendar_.script,calendar_.armed};
+    // A return through a door and a deliberate rest are already black.
+    // Only an awake, in-room interruption starts its own screen fade.
+    if(source==FieldCalendar::Source::Control){
+        action_="idle";
+        animation_.requestMotionState(tick,graph_,{action_,false});
+        transferAt_=tick+exitFade();
+    }else transferAt_=tick;
+    std::cout<<"field_calendar map="<<map()<<" file="<<event_->file<<" script="<<event_->script
+             <<" source="<<int(source)<<" tick="<<tick<<'\n';
+    return true;
+}
+void FieldPlayer::resumeWake(){
+    check(!sleeping()&&!cue_&&!flag_&&!updated_,"Wake requires a clean field arrival");
+    for(const auto& [key,s]:sites_)if(key.first==map()&&!s.motion.empty()){
+        check(!flag_||flag_->motion==s.motion,"Ambiguous wake site");
+        flag_=&s;
+    }
+    check(flag_!=nullptr,"Missing bed on overnight transfer");
+    action_="rest";sleep_=ForcedWake;until_=0;
+    if(flag_->model)animation_.tint(0,flag_->owner,{1,1,1,0});
+}
 void FieldPlayer::restTick(uint64_t tick){
     const auto& s=*flag_;
     auto clip=[&](int n,bool loop=false){
@@ -1096,10 +1683,16 @@ void FieldPlayer::restTick(uint64_t tick){
         if(tick>=until_){clip(2,true);restEvent_=Darken;until_=tick+s.dark;sleep_=Fading;}
         break;
     case Fading:
+    case ForcedWake:
         if(tick>=until_){
+            if(sleep_==Fading&&calendarEvent(tick,FieldCalendar::Source::Sleep)){
+                flag_=nullptr;sleep_=Awake;
+                return;
+            }
             auto& c=progress_.clock;
             const int day=(c[0]+int(c[1]>=int(s.hour)))%365;
             c={day,int(s.hour),0,0,0};
+            calendar_.observe(progress_);
             place(tick,s.wake);clip(2,true);
             restEvent_=Wake;until_=tick+s.light+s.wait;sleep_=Waking;
         }
@@ -1177,7 +1770,7 @@ const FieldPlayer::Resident* FieldPlayer::nearest(bool kicked)const{
     if(kicked){origin[0]+=dx*55;origin[2]+=dz*55;}
     float distance=kicked?67.f:32768.f;
     for(const auto& r:residents_){
-        if(r.map!=map()||!r.cue||!talk_.active(r.cue,progress_))continue;
+        if(r.map!=map()||!r.cue||shotMasked_.contains(r.actor)||!talk_.active(r.cue,progress_))continue;
         const float dy=origin[1]-r.position[1];
         if(kicked?std::abs(dy)>100:(dy<r.talkLow||dy>r.talkHigh))continue;
         if(kicked&&!respondsToKick(r))continue;
@@ -1232,7 +1825,7 @@ void FieldPlayer::resolveEncounter(bool victory){
         page_=0;pages_=1;speaker_=nullptr;
         if(cue_)stageCue(updated_,0);
     }else{
-        if(victory)progress_.counters[encounter_->progressKey()]=1;
+        if(victory&&encounter_->flag)progress_.counters[encounter_->progressKey()]=1;
         if(victory)population_.retire(animation_,updated_,*encounter_);
     }
     encounter_=nullptr;safeUntil_=updated_+120;
@@ -1240,6 +1833,7 @@ void FieldPlayer::resolveEncounter(bool victory){
 void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec4> guests){
     if(encounter_)return;
     restEvent_=NoEvent;updated_=tick;
+    kick_.resumeProps(animation_,tick);
     // The reference field camera reads the last grounded root before
     // this tick's movement. Also sample once on stopping, even if an
     // interaction owns the next tick. Entry and load snap immediately.
@@ -1252,8 +1846,10 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
     doors_.automatic(animation_,tick,area_->mesh,pose_.position,progress_);
     updateFlag(tick);
     if(tick>600&&tick%300==0)animation_.discardHistoryBefore(double(tick)-300);
+    if(input.skipScene&&canSkipScene()){skipScene(tick);return;}
     if(staged){
         const auto locked=staging();
+        advanceShotMovement(tick);
         stageTick(tick,input.confirm&&!locked);
         if(locked||staging())return;
     }
@@ -1266,11 +1862,6 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
     if(doors_.active()&&!doors_.waitingForReply()){
         if(doors_.tick(animation_,tick,pose_,graph_,camera())){
             check(opening_.has_value(),"Door opened without a destination");
-            if(!doors_.scripted()&&startFieldEvent(openingContact_)){
-                doors_.yieldToEvent();opening_.reset();place(tick,pose_);
-                action_="idle";animation_.requestMotionState(tick,graph_,{action_,true});
-                return;
-            }
             pending_=opening_;opening_.reset();transferAt_=tick+exitFade();
             std::cout<<"field_door_open tick="<<tick<<" target="<<pending_->map<<" fade="<<exitFade()<<'\n';
         }
@@ -1287,10 +1878,10 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
             const auto destination=*pending_;pending_.reset();
             enter(destination.map,destination.point,tick);
             // Overlay 28:3874c8 sets flag 99 on exit. Task 0 of each
-            // destination waits 6 then 9 ticks before requesting fade-in
-            // and clearing 99. This is a transient field-clock hold, not a
+            // destination owns the barrier, fade and any extra wait
+            // before clearing 99. This is a transient clock hold, not a
             // saved flag or a new pause on initial handoff / Continue.
-            arrivalClockHoldUntil_=tick+6+9;
+            arrivalClockHoldUntil_=tick+area_->arrivalHold;
         }
         return;
     }
@@ -1310,8 +1901,11 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
     // The event interpreter, inventory/flag screens and field dialogue
     // pause world time. Physical movement, kicks and standing idle do not.
     if(tick>arrivalClockHoldUntil_&&!cue_&&!rewardDelay_&&kick_.message().empty())progress_.advanceClock();
+    calendar_.observe(progress_);
     if(visits_>1&&tick<arrived_+8)return;
     if(menuAvailable()){
+        if(tick>arrivalClockHoldUntil_&&!showingWallet()&&kick_.message().empty()&&
+           calendarEvent(tick,FieldCalendar::Source::Control))return;
         if(const auto call=earth_.poll(progress_)){
             cue_=call;speaker_=nullptr;page_=0;pages_=1;doorArmed_=false;
             action_="idle";
@@ -1325,7 +1919,51 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
         return;
     }
     updateResidents(tick);
-    const auto position=pose_.position;
+    auto position=pose_.position;
+    if(!staged&&menuAvailable()){
+        if(const auto warning=transport_.advance(animation_,tick,progress_,position)){
+            cue_=warning;page_=0;pages_=1;speaker_=nullptr;
+            recallBlocked_=0;recallClosed_=false;
+            action_="run";
+            scene::MotionStateRequest gait{action_,true};gait.extractTranslation=true;gait.blend=12;
+            animation_.requestMotionState(tick,graph_,gait);
+            return;
+        }
+        // Test a moving body against an idle player as well as vice versa.
+        // The scripted recall above clears player collision until control
+        // returns; do not push Jack away from his forced destination.
+        if(transport_.active()){
+            const auto clear=transport_.constrain(area_->mesh,position,position);
+            if(clear!=position){
+                position=clear;
+                place(tick,{position,pose_.yaw});
+            }
+        }
+    }
+    if(transport_.warning(cue_)){
+        // Transport task 2 requests 89/C2 once, starts Jack's return and
+        // only then waits for speech. The timeline reports either a fresh
+        // acknowledgement or timeout here. Keep the movement lock in cue_
+        // but stop publishing the line through cue() as soon as it closes.
+        recallClosed_|=input.confirm;
+        if(transport_.recallNeeded(position)&&recallBlocked_<90){
+            const auto p=transport_.location();
+            const float target=std::atan2(p[0]-position[0],p[2]-position[2]);
+            const float turn=std::remainder(target-pose_.yaw,6.283185307f);
+            pose_.yaw+=std::clamp(turn,-facing_.rate,facing_.rate);
+            const auto stride=animation_.extractedTranslation(actor_);
+            const float step=std::abs(turn)<facing_.tolerance?std::hypot(stride[0],stride[2]):0;
+            const auto next=area_->mesh.move(position,{step*std::sin(pose_.yaw),0,step*std::cos(pose_.yaw)});
+            if(planar(next,position)<.05f)++recallBlocked_;else recallBlocked_=0;
+            place(tick,{next,pose_.yaw});
+            return;
+        }
+        if(action_!="idle"){
+            action_="idle";
+            animation_.requestMotionState(tick,graph_,{action_,true});
+        }
+        input.confirm=recallClosed_;
+    }
     if(cue_){
         // A resident can open a window on the contact frame. Its kick
         // has already spent the hit; retire the recovery while reading,
@@ -1402,7 +2040,7 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
             stageCue(tick,0);
             return;
         }
-        auto site=sites_.find({map(),area_->mesh.trigger(position)});
+        auto site=sites_.find({map(),surface});
         if(site!=sites_.end()){
             flag_=&site->second;action_="idle";
             animation_.requestMotionState(tick,graph_,{action_,true});
@@ -1421,13 +2059,24 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
         if(auto door=doorContact()){
             const auto destination=area_->mesh.exit(door);
             action_="idle";animation_.requestMotionState(tick,graph_,{action_,false});
-            if(const auto blocked=talk_.gate(map(),door)){
+            if(const auto blocked=denial(door)){
                 if(!doors_.start(tick,area_->mesh,door,pose_,walk_,progress_,blocked))cue_=blocked;
                 return;
             }
             // Event doors have their own approach, knock and camera cues.
             // Do not also play the ordinary room-transfer animation.
             if(auto it=events_.find({map(),door});it!=events_.end()){
+                if(const auto bit=it->second.requiredFlag){
+                    // Legacy trainee saves predate the district flag table.
+                    // After the mission starts the journal owns the value.
+                    auto [at,added]=progress_.counters.try_emplace(FieldProgress::storyKey(bit),
+                        !progress_.counters.contains(FieldProgress::storyKey(241)));
+                    if(!at->second){
+                        doors_.start(tick,area_->mesh,door,pose_,walk_,progress_,0,false);
+                        return;
+                    }
+                    at->second=0;
+                }
                 event_=it->second;transferAt_=tick+exitFade();
                 std::cout<<"field_event map="<<map()<<" trigger="<<door<<" file="<<event_->file<<" script="<<event_->script<<'\n';
                 return;
@@ -1435,8 +2084,16 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
             // A scripted exterior knock does not imply that the interior
             // exists in this field bundle or that entering it is authorized.
             if(!destination||!areas_.contains(destination->map)){
-                doors_.start(tick,area_->mesh,door,pose_,walk_,progress_);
+                doors_.start(tick,area_->mesh,door,pose_,walk_,progress_,0,false);
             }else if(doors_.start(tick,area_->mesh,door,pose_,walk_,progress_)){
+                // Gate tasks (e.g. map 20 task 9 -> 103) decide at the validated
+                // floor contact, before any movement to the handle. By the hinge
+                // key the root may already be outside the walkable mesh.
+                // An invitation has its own post-knock reply phase instead.
+                if(!doors_.scripted()&&startFieldEvent(door)){
+                    doors_.yieldToEvent();
+                    return;
+                }
                 opening_=destination;
                 openingContact_=door;
                 std::cout<<"field_door_action map="<<map()<<" trigger="<<door<<" tick="<<tick<<'\n';
@@ -1546,14 +2203,19 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
     for(const auto& r:residents_)
         if(r.map==map()&&r.radius>0&&(r.duties.empty()||r.cue)&&talk_.active(r.cue,progress_))avoid(r.position,r.radius);
     for(const auto& p:guests)avoid({p[0],p[1],p[2]},p[3]);
+    next=transport_.constrain(area_->mesh,position,next);
     for(const auto& obstacle:area_->obstacles)if(obstacle.blocks(position,next))return;
     if(doors_.blocked(map(),position,next))return;
     const auto contact=area_->mesh.trigger(next);
-    if(auto found=events_.find({map(),contact});found!=events_.end()&&found->second.requiredFlag){
+    if(auto found=events_.find({map(),contact});found!=events_.end()&&found->second.requiredFlag&&!doors_.manual(map(),contact)){
         const auto flag=progress_.counters.find(FieldProgress::storyKey(found->second.requiredFlag));
         if(flag!=progress_.counters.end()&&flag->second){
             place(tick,{next,pose_.yaw});action_="idle";
             animation_.requestMotionState(tick,graph_,{action_,false});
+            // field_triggers verifies a clear of this exact guard between
+            // the family load and the event call. Keep the explicit zero:
+            // a skipped scene or a return to the same floor cannot refire it.
+            flag->second=0;
             event_=found->second;transferAt_=tick+exitFade();
             std::cout<<"road_event map="<<map()<<" trigger="<<contact<<" script="<<event_->script<<'\n';
             return;
@@ -1569,8 +2231,9 @@ void FieldPlayer::tick(uint64_t tick,FieldInput input,std::span<const scene::Vec
         distance_+=planar(position,next);
         return;
     }
-    if(exit&&doorArmed_&&startFieldEvent(contact)){
+    if(contact&&doorArmed_&&(exit||earth_.walkTrigger(map(),contact))&&startFieldEvent(contact)){
         action_="idle";animation_.requestMotionState(tick,graph_,{action_,false});
+        if(!exit){place(tick,{next,pose_.yaw});stageCue(tick,0);}
         return;
     }
     if(blocked){
@@ -1670,7 +2333,13 @@ std::optional<scene::ActorInset> ActorPortrait::inset(const scene::AnimationCont
     const auto inv=XMMatrixInverse(nullptr,XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(frame.hierarchy.at(actor_).data())));
     const float y=body_&&animation.query(anchor_,frame.ticks).value_or(0)>=.99f?frame.hierarchy.at(body_)[13]:base[13];
     const auto offset=XMVector3TransformCoord(XMVectorSet(base[12],y,base[14],1),inv);
-    const auto center=offset+XMVectorSet(0,-tuple_[1],0,0);
+    // A passenger attached to a vehicle actor is translated into its seat.
+    // A map anchor (bed, stool, table) is a placement reference, not a
+    // mount: the portrait must still follow the animation's BustupBase
+    // signal and Bip01 height. Ignore neither just because it has a parent.
+    const auto parent=animation.attachmentParent(actor_,frame.ticks);
+    const bool mounted=parent>=0&&animation.scene().nodes.at(parent).name.starts_with("Actor/");
+    const auto center=(mounted?XMVectorSetY(offset,0):offset)+XMVectorSet(0,-tuple_[1],0,0);
     const auto view=inv*XMMatrixLookAtRH(center+XMVectorSet(0,0,tuple_[2],0),center,XMVectorSet(0,-1,0,0));
     // 2eb8b0: a solo speaker uses its side of the camera. For an
     // exchange compare the two origins in view space, before perspective.

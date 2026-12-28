@@ -30,15 +30,20 @@ void RoadBattle::linkStep(uint32_t pressed){
 void RoadBattle::setLink(unsigned id){
     // Overlay 3c58b8/3c58e4 reads the selected skill and tier for each
     // slot, not all learned skills. 2df830 installs a single C-type copy
-    // on every member. All observed duplicate ranks here are monotone.
+    // on every member. Compare tiers, not effect words: higher ranks can
+    // have *shorter* cure timers. Use each member's own unlinked defenses.
     RoadConditions::Shared shared{};
+    std::array<unsigned,4> tiers{};
     std::array<unsigned,11> protection{};
     std::array<int,5> elements{};
     if(id)for(size_t i=0;i<partySize_;++i){
-        const auto& c=bodies_[i].conditions;
+        const auto actor=bodies_[i].info.actor;
+        const auto c=conditions_.at(actor).trained(save_.progress.counters,actor);
+        bodies_[i].usedLink=true;
         if(!c.passive)continue;
-        for(auto& [key,value]:shared)if(!key||key==c.passive){
-            key=c.passive;value=std::max(value,c.rankValue);break;
+        for(size_t k=0;k<shared.size();++k)if(!shared[k].first||shared[k].first==c.passive){
+            if(c.tier>tiers[k]){shared[k]={c.passive,c.rankValue};tiers[k]=c.tier;}
+            break;
         }
         for(size_t n=1;n<protection.size();++n)protection[n]=std::max(protection[n],c.skill[n]);
         for(size_t n=1;n<elements.size();++n)elements[n]=std::max(elements[n],c.elementResistance[n]);
@@ -58,7 +63,7 @@ void RoadBattle::setLink(unsigned id){
         };
         apply(-1);
         const auto previousCure=c.bonus(0x36);
-        const auto& original=conditions_.at(b.info.actor);
+        const auto original=conditions_.at(b.info.actor).trained(save_.progress.counters,b.info.actor);
         c.linked=shared;
         c.skill=id?protection:original.skill;
         c.elementResistance=id?elements:original.elementResistance;

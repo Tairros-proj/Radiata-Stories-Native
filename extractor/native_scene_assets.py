@@ -25,9 +25,11 @@ def require(condition, message):
 
 
 def unpack(data, offset, fmt):
-    size = struct.calcsize('<' + fmt)
-    require(0 <= offset <= len(data) - size, f'Truncated field at {offset:#x}')
-    return struct.unpack_from('<' + fmt, data, offset)
+    # Format diagnostic text only on failure, not on every animation key.
+    fmt = '<' + fmt
+    if not 0 <= offset <= len(data) - struct.calcsize(fmt):
+        raise FormatError(f'Truncated field at {offset:#x}')
+    return struct.unpack_from(fmt, data, offset)
 
 
 def u32(data, offset):
@@ -227,7 +229,7 @@ def mesh_textures(data,base,end,material):
     return textures
 
 
-def mesh(data, base, end, asset_id, skin=None):
+def mesh(data, base, end, asset_id, skin=None, *, field_sides=False):
     start_a, start_b, material = unpack(data, base + 16, '3I')
     # A small number of rigid map decals have no entry points but retain
     # the complete inline stream directly after the 0x70 byte header.
@@ -252,12 +254,21 @@ def mesh(data, base, end, asset_id, skin=None):
     active_texture=next(iter(texture_slots)) if len(texture_slots)==1 else None
     active_palette=0
     active_blend=blend
+    # A geometry part without a material upload reuses the preceding
+    # template. Its +0xc0 can be vertex data, not a new culling command.
+    active_sides=0
     part_controls=None
     for block in attribute_blocks(data, start, stop):
         if block['command']==0x6d and block['address']==0 and block['count']==7:
             part_controls=unpack(block['data'],0,'28H')
         elif block['command']==0x6c and block['address']==7:
             require(block['count']==14,'Unsupported multi-material template')
+            if field_sides:
+                # FPS geometry +0xc0 = inline template +0x70. Values 1
+                # and 2 both allow the back face in the ordinary field pass.
+                sidedness=unpack(block['data'],0x70,'H')[0]
+                require(sidedness in (0,1,2),'Unsupported field sidedness')
+                active_sides=2 if sidedness else 1
             tag=unpack(block['data'],0x50,'Q')[0];require(tag&(1<<46),'Material primitive has no authored state')
             alpha=unpack(block['data'],0x10,'Q')[0];primitive=(tag>>47)&2047
             active_blend=decoded_blend(alpha,primitive)
@@ -275,7 +286,7 @@ def mesh(data, base, end, asset_id, skin=None):
             if current:
                 parts.append(current)
             require(not multiple_textures or active_texture is not None,'Missing initial material binding')
-            current = dict(strips=list(block['data']), attributes=[],texture_slot=active_texture,palette_bank=active_palette,blend=active_blend,controls=part_controls)
+            current = dict(strips=list(block['data']), attributes=[],texture_slot=active_texture,palette_bank=active_palette,blend=active_blend,controls=part_controls,sides=active_sides)
         elif current and block['address'] >= 0x15 and (block['components'] < 4 or block['command'] in (0x6c,0x6d)):
             current['attributes'].append(block)
         elif current and block['bits'] == 8 and block['components'] == 4:
@@ -314,7 +325,8 @@ def mesh(data, base, end, asset_id, skin=None):
         # Omit redundant overrides, preserving older assets' compact format.
         if not unpack(data,base+0x64,'H')[0]&4 or part['uv_offset_enabled'] is True:
             part['uv_offset_enabled']=None
-    uses_groups=mixed_blends or multiple_textures or any(p['palette_bank'] or p['uv_offset_enabled'] is not None or p.get('uv_bank') for p in parts)
+    mixed_sides=len({p['sides'] for p in parts})>1
+    uses_groups=mixed_sides or mixed_blends or multiple_textures or any(p['palette_bank'] or p['uv_offset_enabled'] is not None or p.get('uv_bank') for p in parts)
     vertices, indices, submeshes, part_ranges = [], [], [], []
     for part_index,part in enumerate(parts):
         n = sum(part['strips'])
@@ -406,7 +418,7 @@ def mesh(data, base, end, asset_id, skin=None):
         first = len(vertices)
         part_ranges.append(dict(first_vertex=first,vertex_count=n))
         for pos, normal, tex, rgba in zip(positions, normals, coords, colors):
-            require(all(math.isfinite(x) for x in (*pos, *normal, *tex)), 'Nonfinite mesh attribute')
+            require(all(map(math.isfinite,(*pos, *normal, *tex))), 'Nonfinite mesh attribute')
             if part.get('shadow'):rgba=(0,0,0,rgba[3])
             vertices.append([*pos, *normal, *tex, *[x / 128 for x in rgba]])
         cursor = first
@@ -422,9 +434,12 @@ def mesh(data, base, end, asset_id, skin=None):
             if part['palette_bank']:texture_name+=f'/palette-{part["palette_bank"]:04d}'
             count=len(indices)-first_index
             extra=dict(blend=part['blend']) if mixed_blends else {}
+            if mixed_sides:extra['authored_sides']=part['sides']
             if part['uv_offset_enabled'] is not None:extra['uv_offset_enabled']=part['uv_offset_enabled']
             if 'uv_bank' in part:extra['uv_bank']=part['uv_bank']
-            if submeshes and submeshes[-1]['texture']==texture_name and (not mixed_blends or submeshes[-1]['blend']==part['blend']) and submeshes[-1].get('uv_offset_enabled')==part['uv_offset_enabled'] and submeshes[-1].get('uv_bank')==part.get('uv_bank'):submeshes[-1]['index_count']+=count
+            if (submeshes and submeshes[-1]['texture']==texture_name and
+                    all(submeshes[-1].get(key)==extra.get(key) for key in ('blend','uv_offset_enabled','uv_bank','authored_sides'))):
+                submeshes[-1]['index_count']+=count
             else:submeshes.append(dict(first_index=first_index,index_count=count,texture=texture_name,**extra))
     texture = None
     if material:
@@ -452,6 +467,7 @@ def mesh(data, base, end, asset_id, skin=None):
                 source_inline_material_templates=inline_templates,
                 material_semantics='normalized UV, unlit/ambient selection and authored opaque/alpha/add/subtract blending decoded; untextured default, directional lighting, sampler and ordering fidelity remain incomplete')
     if skin:result['skin']=skin
+    if field_sides and parts and not mixed_sides:result['authored_sides']=parts[0]['sides']
     result['source_parts']=part_ranges
     if len(submeshes)==1:result['texture']=submeshes[0]['texture']
     if submeshes and any('uv_offset_enabled' in g or 'uv_bank' in g for g in submeshes):result['submeshes']=submeshes
@@ -470,6 +486,10 @@ STATIC_SCALAR_TYPES = {0x2a} # 221730: constant alpha, preserving the separate R
 STEP_TYPES = {0x17, 0x1c, 0x0c, 0xf9, 0xfc, 0x3e}
 SCALAR_TYPES = {0x0d, 0x16, 0x18, 0x2c, 0xfb, 0xfe, 0x5c, 0x1d}
 QUATERNION_TYPES = {3, 5, 0x135}
+NATIVE_PROPERTIES = frozenset(PROPERTIES.values())
+CURVE_TYPES = VECTOR_TYPES | STATIC_VECTOR_TYPES | STATIC_SCALAR_TYPES | STEP_TYPES | SCALAR_TYPES | QUATERNION_TYPES
+TIME_AT_12 = VECTOR_TYPES | STATIC_VECTOR_TYPES
+SHORT_SCALARS = STEP_TYPES | STATIC_SCALAR_TYPES
 
 
 def repeated_quaternion_period(payload,times):
@@ -487,8 +507,61 @@ def repeated_quaternion_period(payload,times):
     return period
 
 
+class _RotationSamples:
+    """Immutable validated RNMOTN keys for direct export only.
+
+    A binding conflict can still inspect keys before serialization. Ordinary
+    scene editing and diagnostics continue to receive mutable dictionaries.
+    """
+    __slots__ = ('payload',)
+    def __init__(self, payload):
+        self.payload = bytes(payload)
+
+    def __len__(self):
+        return len(self.payload)//28
+
+    def __getitem__(self, i):
+        if not 0<=i<len(self):
+            raise IndexError(i)
+        t,x,y,z,w,a,b = struct.unpack_from('<7f', self.payload, 28*i)
+        return dict(time=t,value=[x,y,z,w],incoming=a,outgoing=b)
+
+
+def _motion_rotations(data, start, count, packed):
+    """Fuse quaternion validation, unpack and write. Fall back for tangents
+    needing the generic endpoint repair/diagnostic policies."""
+    out = bytearray()
+    put = struct.Struct('<7f').pack
+    if packed is not None:
+        # Time ordering and identical repeated periods were checked by the
+        # source parser. The signed inputs and their unit norm are bounded.
+        for i in range(count):
+            x,y,z,t=packed[i]
+            x,y,z=x/32768,y/32768,z/32768
+            norm=x*x+y*y+z*z
+            require(norm<=1.001,'Invalid compressed quaternion magnitude')
+            out.extend(put(t,x,y,z,math.sqrt(abs(1-norm)),1.,1.))
+    else:
+        # The generic path also handles segmented / nonfinite values.
+        for i in range(count):
+            fields=struct.unpack_from('<8f',data,start+32*i)
+            t,a,b,pad,x,y,z,w=fields
+            if not all(map(math.isfinite,fields)):
+                return None
+            require(pad==0 and x*x+y*y+z*z+w*w>1e-10,'Invalid quaternion key')
+            out.extend(put(t,x,y,z,w,a,b))
+    return _RotationSamples(out)
+
+
+def has_root_motion(data):
+    """Use the same transform policies as clip export, decoding only the exact root."""
+    return any(c['property'] in ('position','rotation','quaternion')
+               for t in animation(data,retain_unsupported=True,only_node='MoveBox')
+               for c in t['channels'])
+
+
 def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emission=False, linear_emission=False,
-              repeated_rotations=False):
+              repeated_rotations=False, only_node=None, _pack_rotations=False):
     require(not (stepped_emission and linear_emission), 'Conflicting emission policies')
     recs = list(records(data))
     require([r[1] for r in recs] == [b'FAS\0', b'HFAS'], 'Expected FAS/HFAS records')
@@ -498,6 +571,16 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
         flags, count, options, name_hash, extra = unpack(data, p+16, 'IHHII')
         p += 32
         channels = []
+        if only_node is not None and name != only_node:
+            # The catalog only needs one binding. Walk every record boundary
+            # but leave the other channel payloads to the motion converter.
+            for _ in range(count):
+                require(p+16<=end,'Truncated curve header')
+                size=struct.unpack_from('<I',data,p+8)[0]
+                require(size>=16 and not size%16 and p+size<=end,'Invalid curve bounds')
+                p+=size
+            tracks.append(dict(node=name,channels=[]))
+            continue
         for _ in range(count):
             channel_flags, kind, keys, size, reserved = unpack(data, p, 'IHHII')
             # Factory 370c70 slots 5b/5c select the same controller (48)
@@ -511,9 +594,9 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                 # as the first, at the next pair of binding slots (70,71).
                 require(channel_flags>>24==(0x70 if kind==0x101 else 0x71), 'Unexpected secondary UV slot')
                 kind-=6
-            require(size>=16 and size%16==0 and p+size<=end and keys>0,
-                    f'Invalid curve bounds/header at {p:#x}: type={kind:#x} keys={keys} size={size} reserved={reserved}')
-            if not emission and kind not in VECTOR_TYPES | STATIC_VECTOR_TYPES | STATIC_SCALAR_TYPES | STEP_TYPES | SCALAR_TYPES | QUATERNION_TYPES:
+            if size<16 or size%16 or p+size>end or not keys:
+                raise FormatError(f'Invalid curve bounds/header at {p:#x}: type={kind:#x} keys={keys} size={size} reserved={reserved}')
+            if not emission and kind not in CURVE_TYPES:
                 require(retain_unsupported, f'Unknown curve type {kind:#x}')
                 channels.append(dict(property=f'unresolved-{kind:02x}',source_type=kind,source_flags=channel_flags,source_binding_flags=reserved,
                                      source_key_count=keys,source_payload=data[p+16:p+size].hex()))
@@ -537,7 +620,7 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                 require(keys==1 and reserved==1,'Constant scalar requires one static binding')
                 require(unpack(data,p+16,'f')[0]==0 and data[p+24:p+32]==bytes(8),
                         'Constant scalar has unexpected time/padding')
-            stride = 8 if kind==0x135 or emission else 48 if kind in VECTOR_TYPES else 32 if kind in QUATERNION_TYPES else (8 if kind in STEP_TYPES | STATIC_SCALAR_TYPES else 16)
+            stride = 8 if kind==0x135 or emission else 48 if kind in VECTOR_TYPES else 32 if kind in QUATERNION_TYPES else (8 if kind in SHORT_SCALARS else 16)
             require(size == (16 + extra_bytes + keys * stride + 15) & ~15, 'Curve byte count mismatch')
             require(p + size <= end and keys > 0, 'Invalid curve bounds/header')
             # Some retail map channels contain several time-reset segments in
@@ -546,9 +629,9 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
             # strict extraction continues to reject until a segment owner is
             # characterized. Other valid channels remain independently usable.
             decode_keys=keys;identical_copies=1
-            if kind!=0x135:
-                time_offset=12 if kind in VECTOR_TYPES | STATIC_VECTOR_TYPES else 0
-                times=[unpack(data,p+16+extra_bytes+i*stride+time_offset,'f')[0] for i in range(keys)]
+            if kind!=0x135 and keys>1:
+                time_offset=12 if kind in TIME_AT_12 else 0
+                times=[struct.unpack_from('<f',data,p+16+extra_bytes+i*stride+time_offset)[0] for i in range(keys)]
                 period=(repeated_quaternion_period(data[p+16:p+16+keys*stride],times)
                         if repeated_rotations and kind==5 and not reserved and channel_flags==0x1000000 else 0)
                 if period:
@@ -569,35 +652,44 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                 p+=size
                 continue
             if kind==0x135:
-                times=[unpack(data,p+16+i*stride+6,'h')[0] for i in range(keys)]
-                resets=[i for i in range(1,keys) if times[i]<=times[i-1]]
-                if resets:
+                # The declared payload bounds were checked above. Read each
+                # 8-byte key exactly once, including its signed time field.
+                packed=list(struct.iter_unpack('<4h',memoryview(data)[p+16:p+16+keys*stride]))
+                period=next((i for i in range(1,keys) if packed[i][3]<=packed[i-1][3]),0)
+                if period:
                     # Retail data can concatenate byte-identical quaternion
                     # arrays. Source21e020 uses cached linear bracketing, not
                     # binary search: every copy yields the same surrounding
                     # samples; clamp endpoints are also identical. Canonicalize
                     # only this proven redundant representation, never sort,
                     # average or discard distinct time-reset segments.
-                    period=resets[0];payload=data[p+16:p+16+keys*stride]
+                    payload=data[p+16:p+16+keys*stride]
                     require(channel_flags==0x01000000 and reserved==0 and period>=2 and
                             keys%period==0 and payload==payload[:period*stride]*(keys//period),
                             f'Non-increasing key times: {name} type={kind:#x}')
                     decode_keys=period;identical_copies=keys//period
-            samples = []
-            for i in range(decode_keys):
+            if kind in QUATERNION_TYPES and not ((kind==5 and channel_flags==0x01000202) or
+                    (channel_flags&255 in (0,1,5) and (channel_flags>>8)&255 in (0,1,5))):
+                raise FormatError(f'Unsupported quaternion outside-curve policy: {name} type={kind:#x} flags={channel_flags:#x}')
+            samples = None
+            if _pack_rotations and kind in QUATERNION_TYPES:
+                samples=_motion_rotations(data,p+16,decode_keys,packed if kind==0x135 else None)
+            if samples is None:
+                samples=[]
+            sample_layout=f'<{stride//4}f'
+            for i in range(0 if samples else decode_keys):
                 if kind==0x135:
                     # 0x21c200: signed XYZ / 32768 (ITOF15), positive W
                     # reconstructed by sqrt(abs(1-dot(XYZ,XYZ))), signed
                     # integer time at +6; 0x21c6e8 uses unwarped slerp.
-                    x,y,z,time=unpack(data,p+16+i*stride,'4h');xyz=[v/32768 for v in (x,y,z)]
-                    norm=sum(v*v for v in xyz)
+                    x,y,z,time=packed[i]
+                    x,y,z=x/32768,y/32768,z/32768
+                    norm=x*x+y*y+z*z
                     require(norm<=1.001,'Invalid compressed quaternion magnitude')
-                    require(channel_flags&255 in (0,1,5) and (channel_flags>>8)&255 in (0,1,5),
-                            f'Unsupported quaternion outside-curve policy: {name} type={kind:#x} flags={channel_flags:#x}')
-                    sample=dict(time=float(time),value=xyz+[math.sqrt(abs(1-norm))],incoming=1.,outgoing=1.)
+                    sample=dict(time=float(time),value=[x,y,z,math.sqrt(abs(1-norm))],incoming=1.,outgoing=1.)
                     require(not samples or sample['time']>samples[-1]['time'],'Non-increasing key times')
                     samples.append(sample);continue
-                raw = unpack(data, p + 16 + extra_bytes + i * stride, f'{stride//4}f')
+                raw = struct.unpack_from(sample_layout,data,p+16+extra_bytes+i*stride)
                 if kind in STATIC_VECTOR_TYPES:
                     require(raw[3]==0,'Constant vector has unexpected padding')
                     sample=dict(time=0.,value=list(raw[:3]),incoming=[0.,0.,0.],outgoing=[0.,0.,0.])
@@ -607,19 +699,14 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                     # 0x21d038..0x21d0b0: Hermite time easing, then shortest
                     # quaternion slerp (0x1e9ef0). This is not XYZ Euler data.
                     require(raw[3]==0 and sum(v*v for v in raw[4:])>1e-10,'Invalid quaternion key')
-                    # The authored map rotation track has paired locked ends.
-                    # Do not accept 2 as a standalone policy on actor clips.
-                    require((kind==5 and channel_flags==0x01000202) or
-                            (channel_flags&255 in (0,1,5) and (channel_flags>>8)&255 in (0,1,5)),
-                            f'Unsupported quaternion outside-curve policy: {name} type={kind:#x} flags={channel_flags:#x}')
                     sample=dict(time=raw[0],value=list(raw[4:]),incoming=raw[1],outgoing=raw[2])
                 else:
                     sample = dict(time=raw[0], value=[raw[1]], incoming=[raw[2] if stride == 16 else 0], outgoing=[raw[3] if stride == 16 else 0])
-                require(math.isfinite(sample['time']) and all(math.isfinite(x) for x in sample['value']),
-                        f'Nonfinite curve value: {name} type={kind:#x} key={i}')
+                if not math.isfinite(sample['time']) or not all(map(math.isfinite,sample['value'])):
+                    raise FormatError(f'Nonfinite curve value: {name} type={kind:#x} key={i}')
                 for field,unused in (('incoming',i==0),('outgoing',i==decode_keys-1)):
                     values=sample[field] if isinstance(sample[field],list) else [sample[field]]
-                    if not all(math.isfinite(v) for v in values):
+                    if not all(map(math.isfinite,values)):
                         # Exporters leave NaNs in unused endpoint tangents.
                         # Clamp/repeat never evaluate them; interior tangents
                         # and all sampled values must still be finite.
@@ -627,7 +714,8 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                                 f'Nonfinite active curve tangent: {name} type={kind:#x} key={i}')
                         sample[field]=[0.]*len(values) if isinstance(sample[field],list) else 0.
                         sample.setdefault('source_unused_nonfinite',[]).append(field)
-                require(not samples or sample['time'] > samples[-1]['time'], f'Non-increasing key times: {name} type={kind:#x} key={i} at={p:#x} time={sample["time"]}')
+                if samples and sample['time']<=samples[-1]['time']:
+                    raise FormatError(f'Non-increasing key times: {name} type={kind:#x} key={i} at={p:#x} time={sample["time"]}')
                 samples.append(sample)
             if emission and linear_emission:
                 # 1d5720 -> 21f6f0, 21f73c..74c: mix two adjacent
@@ -656,7 +744,7 @@ def animation(data, *, retain_unsupported=False, secondary_uv=False, stepped_emi
                            source_extra=extra, channels=channels))
     require(p == end, 'FAS did not end at next record')
     require(len(tracks) == u32(data, recs[1][0] + 16), 'Track count mismatch')
-    return tracks
+    return tracks if only_node is None else [t for t in tracks if t['node']==only_node]
 
 
 def particle(data, base, end, asset_id, shared_drawable=None):
@@ -1171,7 +1259,7 @@ def morph_binding(data, base, end, owner, node):
             values=unpack(data,q+16+32*i,'3fI3fI');vertex=values[7]
             require(values[3]==0 and vertex<part['vertex_count'] and (index,vertex) not in seen,'Invalid/duplicate morph vertex')
             seen.add((index,vertex));delta=[*values[:3],*values[4:7]]
-            require(all(math.isfinite(v) for v in delta),'Nonfinite morph delta')
+            require(all(map(math.isfinite,delta)),'Nonfinite morph delta')
             deltas[part['first_vertex']+vertex]=delta
         q+=size
     require(q==end,'Trailing morph data')
@@ -1200,10 +1288,17 @@ def initialize_structural_root(node):
                 geometry_scale=[1,1,1],color=[1,1,1,1])
 
 
-def extract(rmac, fas=None, asset_id=None, *, geometry_only=False):
+def extract(rmac, fas=None, asset_id=None, *, geometry_only=False, field_sides=False):
     require(not geometry_only or fas is None, 'Geometry-only diagnostics cannot claim animation playback')
     asset_id = asset_id or source_id(rmac)
     data, curves = Path(rmac).read_bytes(), Path(fas).read_bytes() if fas else b''
+    return extract_bytes(data,asset_id,curves=curves,geometry_only=geometry_only,field_sides=field_sides)
+
+
+def extract_bytes(data, asset_id, *, curves=b'', geometry_only=False, field_sides=False, motion_rig=False):
+    """Parse a decoded RMAC without a temporary filesystem round trip."""
+    require(not geometry_only or not curves, 'Geometry-only diagnostics cannot claim animation playback')
+    require(not motion_rig or geometry_only, 'Motion rigs are not complete scenes')
     recs = list(records(data))
     by_offset = {r[0]: r for r in recs}
     graphs = [r for r in recs if r[1] == b'FSS\0']
@@ -1266,7 +1361,15 @@ def extract(rmac, fas=None, asset_id=None, *, geometry_only=False):
         start,kind,stop=by_offset.get(node['source_resource_offset'],(0,b'',0))
         require(kind==b'IDOM','Skeletal node missing modifier')
         skins[owner['mesh']]=skin_binding(data,start,stop,nodes,u32(data,owner['source_resource_offset']+68))
-    meshes = [mesh(data, p, end, asset_id,skins.get(f'mesh-{p:08x}')) for p, kind, end in recs if kind == b'FPS\0' and p not in empty_meshes]
+    # A clip serializes no drawable geometry. Retain the complete hierarchy,
+    # all morph owners (including their bounds checks), and the full model
+    # whenever particle binding may traverse the mesh or material streams.
+    mesh_offsets={p for p,kind,_ in recs if kind==b'FPS\0' and p not in empty_meshes}
+    if motion_rig and not any(kind==b'LCTP' for _,kind,_ in recs):
+        mesh_offsets.intersection_update(nodes[n['parent']]['source_resource_offset']
+                                        for n in nodes if n['source_flags']>>24==0x41)
+    meshes = [mesh(data, p, end, asset_id,skins.get(f'mesh-{p:08x}'),field_sides=field_sides)
+              for p, kind, end in recs if p in mesh_offsets]
     by_mesh={m['id']:m for m in meshes}
     for node in nodes:
         if node['source_flags']>>24!=0x41:continue
@@ -1315,7 +1418,7 @@ def overlay_rgb_scale(mesh):
     return 128.0 / 255.0
 
 
-def compile_scene(scene):
+def compile_scene(scene, *, _motion_nodes=None):
     """Small versioned native format. All source offsets/unknown fields stay offline."""
     require(scene['format'] == 'radiata-native-scene-v1', 'Unknown scene version')
     motion_only=scene.get('motion_only',False)
@@ -1325,7 +1428,10 @@ def compile_scene(scene):
     require(all(type(n.get('fit_skeletal_near_plane',False)) is bool for n in scene['nodes']),'Invalid skeletal near-plane policy')
     require(all(n.get('render_camera','world') in ('world','source-overlay') for n in scene['nodes']),'Invalid native render camera')
     require(all(type(m.get('material',{}).get('cull_back',False)) is bool for m in scene['meshes']),'Invalid face-culling policy')
-    version20=not motion_only and any(e.get('native_supported') and (e.get('birth_child_node') or e.get('cast_birth'))
+    version21=not motion_only and (any('mesh_source' in n for n in scene['nodes']) or
+                                   any('authored_sides' in m or any('authored_sides' in g for g in m.get('submeshes',[]))
+                                       for m in scene['meshes']))
+    version20=version21 or not motion_only and any(e.get('native_supported') and (e.get('birth_child_node') or e.get('cast_birth'))
                                     for e in scene.get('emitters',[]))
     version19=version20 or not motion_only and any(e.get('native_supported') and (e.get('actor_sprites') or e.get('volume_radial') or e.get('shell_sprite'))
                                       for e in scene.get('emitters',[]))
@@ -1344,14 +1450,17 @@ def compile_scene(scene):
     motion_transitions=scene.get('motion_transitions',False)
     require(type(motion_transitions) is bool and (not motion_transitions or motion_only),'Transitions require a motion-only asset')
     require(not version14 or not motion_only,'Rendering policies cannot be stored in motion assets')
-    out = bytearray(b'RNMOTN05' if motion_only and version12 else b'RNMOTN04' if motion4 else b'RNMOTN03' if motion_only and version11 else b'RNMOTN02' if motion_transitions else b'RNMOTN01' if motion_only else b'RNSCEN20' if version20 else b'RNSCEN19' if version19 else b'RNSCEN18' if version18 else b'RNSCEN17' if version17 else b'RNSCEN16' if version16 else b'RNSCEN15' if version15 else b'RNSCEN14' if version14 else b'RNSCEN13' if version13 else b'RNSCEN12' if version12 else b'RNSCEN11' if version11 else b'RNSCEN10' if version10 else b'RNSCENE9' if version9 else b'RNSCENE8' if version8 else b'RNSCENE7')
+    out = bytearray(b'RNMOTN05' if motion_only and version12 else b'RNMOTN04' if motion4 else b'RNMOTN03' if motion_only and version11 else b'RNMOTN02' if motion_transitions else b'RNMOTN01' if motion_only else b'RNSCEN21' if version21 else b'RNSCEN20' if version20 else b'RNSCEN19' if version19 else b'RNSCEN18' if version18 else b'RNSCEN17' if version17 else b'RNSCEN16' if version16 else b'RNSCEN15' if version15 else b'RNSCEN14' if version14 else b'RNSCEN13' if version13 else b'RNSCEN12' if version12 else b'RNSCEN11' if version11 else b'RNSCEN10' if version10 else b'RNSCENE9' if version9 else b'RNSCENE8' if version8 else b'RNSCENE7')
     def put(fmt, *values):
-        require(all(not isinstance(v, float) or math.isfinite(v) for v in values), 'Nonfinite native field')
+        # Avoid allocating a generator per field in large animation streams.
+        for v in values:
+            if isinstance(v, float) and not math.isfinite(v):
+                raise FormatError('Nonfinite native field')
         out.extend(struct.pack('<'+fmt, *values))
     def string(value):
         raw = value.encode('utf8')
         require(len(raw) <= 4096, 'String too long')
-        put('I', len(raw)); out.extend(raw)
+        out.extend(struct.pack('<I',len(raw))); out.extend(raw)
     meshes, nodes = scene['meshes'], scene['nodes']
     mesh_ids = {m['id']: i for i, m in enumerate(meshes)}
     require(len(mesh_ids) == len(meshes), 'Duplicate mesh ID')
@@ -1362,9 +1471,9 @@ def compile_scene(scene):
         rotation_axes = [c['axis'] for c in t['channels'] if c['property'] == 'rotation']
         require(not rotation_axes or sorted(rotation_axes) == [0, 1, 2], 'Rotation tracks require all three axes')
         for c in t['channels']:
-            require(c['property'] in PROPERTIES.values() or c['property'] in
+            require(c['property'] in NATIVE_PROPERTIES or c['property'] in
                     ('quaternion','unresolved-1c', 'unresolved-1d', 'unresolved-5c', 'unresolved-9a', 'unresolved-fb'), 'Unknown animation property')
-    channels = [(node_ids.get(t['node'], -1), c) for t in scene['tracks'] for c in t['channels'] if c['property'] in PROPERTIES.values()]
+    channels = [(node_ids.get(t['node'], -1), c) for t in scene['tracks'] for c in t['channels'] if c['property'] in NATIVE_PROPERTIES]
     require(all(n >= 0 or c['property'] == 'ambient' for n, c in channels), 'Unbound animation target')
     controls = [(n,c['axis']) for n,c in channels if c['property']=='control']
     require(len(set(controls)) == len(controls), 'Ambiguous native control binding')
@@ -1374,19 +1483,40 @@ def compile_scene(scene):
     require(not set(qnodes)&{n for n,c in channels if c['property']=='rotation'},'Conflicting Euler and quaternion channels')
     put('IIIf', len(nodes), len(meshes), len(channels), scene['ticks_per_second'])
     if motion4:put('f',scene['motion_duration'])
-    for n in nodes:
+    # An ISO actor batch shares one fixed bind pose. Cache only serialized
+    # nodes, never a clip header, duration, channel or transition. Motion
+    # formats 01..05 have the same node layout (version14+ is forbidden).
+    cache_nodes=_motion_nodes is not None
+    require(not cache_nodes or motion_only, 'Only fixed motion rigs can share node bytes')
+    node_start=len(out)
+    if cache_nodes and _motion_nodes:
+        out.extend(_motion_nodes)
+    default_camera = dict(fov_horizontal=0, target=0, near=1, far=100000)
+    for n in (() if cache_nodes and _motion_nodes else nodes):
         string(n['name'])
-        camera = n.get('camera', dict(fov_horizontal=0, target=0, near=1, far=100000))
-        put('iiII', n['parent'], mesh_ids.get(n['mesh'], -1), int(n['visible']), camera['target'])
-        put('3f', *n['position']); put('4f', *n['rotation']); put('3f', *n['scale'])
-        put('3f', *n['geometry_position']); put('4f', *n['geometry_rotation']); put('3f', *n['geometry_scale']); put('4f', *n['color'])
-        put('3f', camera['fov_horizontal'], camera['near'], camera['far'])
+        camera = n.get('camera', default_camera)
+        pos,rot,scale=n['position'],n['rotation'],n['scale']
+        geo_pos,geo_rot,geo_scale=n['geometry_position'],n['geometry_rotation'],n['geometry_scale']
+        color=n['color']
+        require(len(pos)==len(scale)==len(geo_pos)==len(geo_scale)==3 and
+                len(rot)==len(geo_rot)==len(color)==4, 'Invalid native transform dimensions')
         inherit=n.get('inherit_color',True)
         require(type(inherit) is bool,'Invalid color inheritance policy')
-        put('I',int(inherit))
+        put('iiII27fI', n['parent'], mesh_ids.get(n['mesh'], -1), int(n['visible']), camera['target'],
+            *pos,*rot,*scale,*geo_pos,*geo_rot,*geo_scale,*color,
+            camera['fov_horizontal'], camera['near'], camera['far'], int(inherit))
         if version14:
             fit=n.get('fit_skeletal_near_plane',False);require(type(fit) is bool,'Invalid skeletal near-plane policy');put('I',int(fit))
         if version18:put('I',int(n.get('render_camera','world')=='source-overlay'))
+        if version21:
+            source = n.get('mesh_source')
+            if source is not None:
+                require(source in node_ids and n['mesh'] and
+                        nodes[node_ids[source]]['mesh']==n['mesh'] and
+                        'mesh_source' not in nodes[node_ids[source]], 'Invalid native mesh instance')
+            put('i',node_ids[source] if source is not None else -1)
+    if cache_nodes and not _motion_nodes:
+        _motion_nodes.extend(out[node_start:])
     overlay_meshes={n['mesh'] for n in nodes if n.get('render_camera')=='source-overlay' and n.get('mesh')}
     world_meshes={n['mesh'] for n in nodes if n.get('render_camera')!='source-overlay' and n.get('mesh')}
     for m in meshes:
@@ -1404,13 +1534,26 @@ def compile_scene(scene):
         put('I',('opaque','alpha','add','subtract','brighten').index(blend))
         if version14:
             cull=material.get('cull_back',False);require(type(cull) is bool,'Invalid face-culling policy');put('I',int(cull))
+        if version21:
+            sides=m.get('authored_sides',0)
+            require(type(sides) is int and 0<=sides<=2,'Invalid mesh sidedness')
+            put('I',sides)
         put('II', len(m['vertices']), len(m['indices']))
         scale=overlay_rgb_scale(m) if m['id'] in overlay_meshes else 1.0
         require(scale==1.0 or m['id'] not in world_meshes,'Separate world and overlay color encodings require separate mesh records')
-        for v in m['vertices']:
-            if scale==1.0:put('12f', *v)
-            else:put('12f', *v[:8], *(value*scale for value in v[8:11]), v[11])
-        for index in m['indices']: put('I', index)
+        if scale==1.0:
+            for v in m['vertices']:
+                require(all(map(math.isfinite,v)), 'Nonfinite native field')
+                out.extend(struct.pack('<12f',*v))
+        else:
+            for v in m['vertices']:
+                put('12f', *v[:8], *(value*scale for value in v[8:11]), v[11])
+        # Already bounded by the decoded mesh. struct still checks every
+        # index is an unsigned 32-bit integer, including hand-edited scenes.
+        indices=m['indices']
+        for start in range(0,len(indices),4096):
+            chunk=indices[start:start+4096]
+            out.extend(struct.pack(f'<{len(chunk)}I',*chunk))
         if version8:
             depth=material.get('depth_write',False)
             require(type(depth) is bool,'Invalid depth-write policy');put('I',int(depth))
@@ -1442,6 +1585,10 @@ def compile_scene(scene):
                 if version13:
                     enabled=group.get('uv_offset_enabled');require(enabled is None or type(enabled) is bool,'Invalid per-part UV policy')
                     put('I',2 if enabled is None else int(enabled))
+                if version21:
+                    sides=group.get('authored_sides',0)
+                    require(type(sides) is int and 0<=sides<=2,'Invalid submesh sidedness')
+                    put('I',sides)
             require(not groups or cursor==len(m['indices']),'Submeshes do not cover mesh')
         if version11:
             morphs=m.get('morphs',[]);require(len(morphs)<=64,'Morph budget exceeded');put('I',len(morphs));seen=set()
@@ -1450,7 +1597,10 @@ def compile_scene(scene):
                 require(shape['minimum']<=shape['initial']<=shape['maximum'],'Invalid morph limits')
                 require(len(shape['deltas'])==len(m['vertices']),'Morph/vertex count mismatch')
                 put('I3f',node_ids[shape['node']],shape['initial'],shape['minimum'],shape['maximum'])
-                for delta in shape['deltas']:require(len(delta)==6,'Invalid morph delta');put('6f',*delta)
+                for delta in shape['deltas']:
+                    require(len(delta)==6,'Invalid morph delta')
+                    require(all(map(math.isfinite,delta)), 'Nonfinite native field')
+                    out.extend(struct.pack('<6f',*delta))
     properties = ['position', 'scale', 'rotation', 'visibility', 'color', 'opacity', 'ambient', 'emission_rate', 'particle_color', 'uv_offset', 'control', 'morph_weight']
     for node, c in channels:
         require(c['keys'] and len(c['keys'][0]['value']) in (1, 3), 'Invalid native curve dimensions')
@@ -1465,11 +1615,12 @@ def compile_scene(scene):
             ('clamp','repeat','relative-repeat').index(c['before']), ('clamp','repeat','relative-repeat').index(c['after']), len(c['keys'][0]['value']), len(c['keys']))
         for index, k in enumerate(c['keys']):
             require(not index or k['time'] > c['keys'][index-1]['time'], 'Non-increasing key times')
-            put('f', k['time'])
-            for key in ('value', 'incoming', 'outgoing'):
-                value = k[key]
-                require(len(value) == dimensions, 'Inconsistent native curve dimensions')
-                put('3f', *(value + [0] * (3-len(value))))
+            value,inc,dec=k['value'],k['incoming'],k['outgoing']
+            require(len(value)==len(inc)==len(dec)==dimensions, 'Inconsistent native curve dimensions')
+            if dimensions==1:
+                put('2f8xf8xf8x',k['time'],value[0],inc[0],dec[0])
+            else:
+                put('10f',k['time'],*value,*inc,*dec)
     emitters = [e for e in scene.get('emitters', []) if e['native_supported']]
     put('I', len(emitters))
     for e in emitters:
@@ -1538,21 +1689,30 @@ def compile_scene(scene):
             put('I',child)
     if version9:
         put('I',len(quaternions))
+        quaternion_key=struct.Struct('<7f')
         for node,c in quaternions:
             require(c['interpolation']=='slerp-hermite' and c['before'] in ('repeat','clamp','relative-repeat') and c['after'] in ('repeat','clamp','relative-repeat'),
                     'Unknown quaternion curve policy')
             require(0<len(c['keys'])<=65536,'Invalid quaternion key count')
             put('IIII',node,('clamp','repeat','relative-repeat').index(c['before']),('clamp','repeat','relative-repeat').index(c['after']),len(c['keys']))
+            if motion_only and isinstance(c['keys'],_RotationSamples):
+                out.extend(c['keys'].payload)
+                continue
             for i,k in enumerate(c['keys']):
-                require(len(k['value'])==4 and sum(v*v for v in k['value'])>1e-10,'Invalid quaternion key')
+                value=k['value']
+                require(len(value)==4 and sum(v*v for v in value)>1e-10,'Invalid quaternion key')
                 require(not i or k['time']>c['keys'][i-1]['time'],'Non-increasing quaternion keys')
-                put('7f',k['time'],*k['value'],k['incoming'],k['outgoing'])
+                fields=(k['time'],*value,k['incoming'],k['outgoing'])
+                require(all(map(math.isfinite,fields)), 'Nonfinite native field')
+                out.extend(quaternion_key.pack(*fields))
     if motion_transitions or motion_only and version11:
         # Keep source class distinctions offline. Packed quaternions use a
         # linear pre-roll; float quaternions keep their eased curve policy.
+        transitions=[]
         for node,c in channels+quaternions:
             policy=c.get('transition',0)
             require(type(policy) in (int,bool) and policy in ((0,1,2) if c['property']=='quaternion' else (0,1)) and
                     (not policy or c['property']!='control' and c['interpolation']!='step'), 'Invalid motion transition policy')
-            put('I',int(policy))
+            transitions.append(int(policy))
+        out.extend(struct.pack(f'<{len(transitions)}I',*transitions))
     return bytes(out)

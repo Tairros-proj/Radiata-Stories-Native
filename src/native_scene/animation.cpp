@@ -3,6 +3,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <limits>
+#include <type_traits>
 #include <DirectXMath.h>
 
 namespace radiata::scene {
@@ -126,9 +127,19 @@ void AnimationController::stopMotion(double at,size_t actor){
     for(const auto node:selected){const auto held=animationTime(node,at);append(clocks_[node],Clock{at,{held,held,0,ClipMode::Hold}});}
     motionOwners_.erase(actor);graphOwners_.erase(actor);movements_.erase(actor);
 }
-void AnimationController::tint(double at,size_t node,Vec4 value){
+Vec4 AnimationController::Tint::sample(double tick)const{
+    if(!duration||tick>=at+duration)return value;
+    auto result=from;
+    const float amount=float(std::clamp((tick-at)/duration,0.,1.));
+    for(size_t i=0;i<result.size();++i)result[i]+=amount*(value[i]-from[i]);
+    return result;
+}
+void AnimationController::tint(double at,size_t node,Vec4 value,double duration){
     require(node<scene_.nodes.size(),"Invalid tint actor");for(float f:value)require(std::isfinite(f)&&f>=0&&f<=16,"Invalid material multiplier");
-    append(tints_[node],Tint{at,value});
+    require(duration>=0&&duration<=65535,"Invalid tint duration");
+    auto& history=tints_[node];
+    const auto from=history.empty()?Vec4{1,1,1,1}:history.back().sample(at);
+    append(history,Tint{at,duration,from,value});
 }
 void AnimationController::enableDraws(double at,bool visible){
     for(size_t i=0;i<scene_.nodes.size();++i)if(scene_.nodes[i].mesh>=0)enable(at,i,visible);
@@ -157,8 +168,16 @@ void AnimationController::turn(double at,size_t actor,Vec3 target,float rate,flo
 void AnimationController::turnTo(double at,size_t actor,size_t target,float yawOffset,float rate,float blend,float duration){
     require(target<scene_.nodes.size()&&std::isfinite(yawOffset)&&std::abs(yawOffset)<=6.28318531f&&
         std::isfinite(duration)&&(duration==-1||(duration>0&&duration<=65535)),"Invalid turn target owner");
-    advanceMotions(at);const auto frame=evaluateInternal(at,nullptr);const auto& a=frame.hierarchy[actor];const auto& b=frame.hierarchy[target];
-    turn(at,actor,{0,std::atan2(b[12]-a[12],b[14]-a[14])+yawOffset,0},rate,blend);
+    advanceMotions(at);
+    const auto yaw=[&]{
+        if(attachmentParent(actor,at)<0&&attachmentParent(target,at)<0){
+            const auto a=localTransform(actor,at).position,b=localTransform(target,at).position;
+            return std::atan2(b[0]-a[0],b[2]-a[2]);
+        }
+        const auto frame=evaluateInternal(at,nullptr);const auto& a=frame.hierarchy[actor];const auto& b=frame.hierarchy[target];
+        return std::atan2(b[12]-a[12],b[14]-a[14]);
+    }();
+    turn(at,actor,{0,yaw+yawOffset,0},rate,blend);
     auto& t=turns_.at(actor);t.targetNode=target;t.yawOffset=yawOffset;t.duration=duration;
 }
 void AnimationController::setTurnTranslationTolerance(double at,size_t actor,std::optional<float> radians){
@@ -255,8 +274,7 @@ void AnimationController::positionKeys(double at,size_t node,std::vector<Key> ke
     if(captureStart){
         // Capture the evaluated LOCAL placement before replacing its owner.
         // World space would apply parent transforms twice for attached actors.
-        std::vector<LocalPose> local;evaluateInternal(at,&local);
-        keys.insert(keys.begin(),Key{0,local.at(node).position,{},{}});
+        keys.insert(keys.begin(),Key{0,localTransform(node,at).position,{},{}});
     }
     solvePathTangents(keys,tangents);
     auto curve=std::make_shared<Channel>();curve->node=int32_t(node);curve->property=Property::Position;
@@ -274,10 +292,10 @@ void AnimationController::resetCameraMovement(double at,size_t camera){
     const auto target=scene_.nodes[camera].cameraTarget;
     require(target<scene_.nodes.size()&&target!=camera,"Invalid camera target");
     for(auto node:{camera,size_t(target)})require(positions_[node].empty()||at>=positions_[node].back().at,"Camera reset must be chronological");
-    std::vector<LocalPose> local;evaluateInternal(at,&local);
     // Cancels eye/aim movement only. Independent scalar lens controllers keep
     // running, and attached cameras capture local coordinates, not world space.
-    position(at,camera,local[camera].position);position(at,target,local[target].position);
+    const auto eye=localTransform(camera,at).position,aim=localTransform(target,at).position;
+    position(at,camera,eye);position(at,target,aim);
 }
 void AnimationController::cameraFov(double at,size_t node,float value){
     lenses_.request(at,node,LensProperty::FieldOfView,value,0);
@@ -403,8 +421,65 @@ void AnimationController::startMotion(double at,const PendingMotion& pending){
         const auto owner=motionOwners_.find(motion->actor);
         if(at>0&&owner!=motionOwners_.end()&&owner->second.active&&owner->second.infinite&&owner->second.boundary==at)
             captureAt=std::nextafter(at,-std::numeric_limits<double>::infinity());
-        evaluateInternal(captureAt,&local);
-        for(const auto& c:motion->channels)if(c.transition){const auto& p=local.at(c.node);Vec3 value{};
+        // A cut can ask several actors to blend on the same tick. When
+        // changing clips on an identical skeleton, only that skeleton's
+        // channels can own the outgoing local pre-keys. Do not evaluate the
+        // entire map once per actor. Keep the general capture for a change
+        // of model, morph clamping, and the first clip after a release.
+        std::map<size_t,LocalPose> sampled;
+        auto capture=[&]{
+            const auto it=motionHistory_.find(motion->actor);
+            if(it==motionHistory_.end()||it->second.empty())return false;
+            const auto& prev=it->second.back();
+            if(prev.at>captureAt||!prev.motion||prev.motion->nodes!=motion->nodes)return false;
+            for(const auto& c:motion->channels)if(c.transition){
+                if(c.property==Property::MorphWeight)return false;
+                sampled.try_emplace(c.node);
+            }
+            for(const auto& c:motion->quaternions)if(c.transition)sampled.try_emplace(c.node);
+            for(auto& [i,p]:sampled){
+                const auto& node=scene_.nodes.at(i);
+                p={node.position,node.scale,{},node.rotation,node.color,false,node.visible};
+                if(node.mesh>=0)p.uvOffset=scene_.meshes.at(node.mesh).material.uvOffset;
+            }
+            auto apply=[&](const auto& curves,bool transition){
+                for(const auto& c:curves){
+                    auto match=sampled.find(c.node);
+                    if(match==sampled.end())continue;
+                    const auto time=animationTime(c.node,captureAt);
+                    if(transition&&time>=c.keys.back().time)continue;
+                    auto& p=match->second;
+                    if constexpr(std::is_same_v<std::decay_t<decltype(c)>,QuaternionChannel>){
+                        p.rotation=sample(c,time);
+                    }else{
+                        const auto v=sample(c,time);
+                        switch(c.property){
+                        case Property::Position:p.position=v;break;
+                        case Property::Scale:p.scale=v;break;
+                        case Property::Rotation:p.euler[c.axis]=v[0];p.rotationDriven=true;break;
+                        case Property::Color:std::copy(v.begin(),v.end(),p.color.begin());break;
+                        case Property::Opacity:p.color[3]=v[0];break;
+                        case Property::UvOffset:p.uvOffset.at(c.axis)=v[0];break;
+                        default:break;
+                        }
+                    }
+                }
+            };
+            apply(prev.motion->channels,false);apply(prev.motion->quaternions,false);
+            apply(prev.transitions,true);apply(prev.quaternionTransitions,true);
+            for(auto& [i,p]:sampled){
+                const auto script=nodeState(i,captureAt);
+                if(script.position)p.position=*script.position;
+                if(script.scale)p.scale=*script.scale;
+                if(script.rotation){p.euler=*script.rotation;p.rotationDriven=true;}
+                if(script.passiveRotation){p.rotation=*script.passiveRotation;p.rotationDriven=false;}
+            }
+            return true;
+        };
+        const bool partial=capture();
+        if(!partial)evaluateInternal(captureAt,&local);
+        auto pose=[&](size_t i)->const LocalPose&{return partial?sampled.at(i):local.at(i);};
+        for(const auto& c:motion->channels)if(c.transition){const auto& p=pose(c.node);Vec3 value{};
             switch(c.property){
             case Property::Position:value=p.position;break;
             case Property::Scale:value=p.scale;break;
@@ -423,7 +498,7 @@ void AnimationController::startMotion(double at,const PendingMotion& pending){
             auto curve=c;curve.repeatBefore=curve.repeatAfter=false;
             curve.keys={{first,value,{},{}},c.keys.front()};entry.transitions.push_back(std::move(curve));
         }
-        for(const auto& c:motion->quaternions)if(c.transition){const auto& p=local.at(c.node);auto rotation=p.rotation;
+        for(const auto& c:motion->quaternions)if(c.transition){const auto& p=pose(c.node);auto rotation=p.rotation;
             if(p.rotationDriven)XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(rotation.data()),XMQuaternionConjugate(XMQuaternionRotationRollPitchYaw(p.euler[0],p.euler[1],p.euler[2])));
             auto curve=c;curve.repeatBefore=curve.repeatAfter=false;
             const float tangent=c.transition==2?1.f:0.f;
@@ -689,6 +764,10 @@ void AnimationController::advanceMotions(double at){
     using namespace DirectX;
     struct Desired {std::string graph;MotionStateRequest policy;};std::vector<Desired> desired;
     for(auto& [actor,m]:movements_)if(m.follower.active()&&at>m.tick){
+        // A held route keeps its cursor, steering and final easing phase.
+        // Idle/gesture motion still advances but cannot bank root displacement
+        // for one large step when the dialogue releases the route.
+        if(m.suspended){m.tick=at;m.accumulated={};continue;}
         const auto p=localTransform(actor,m.tick);
         auto q=XMLoadFloat4(reinterpret_cast<const XMFLOAT4*>(p.rotation.data()));
         if(p.rotationDriven)q=XMQuaternionConjugate(XMQuaternionRotationRollPitchYaw(p.euler[0],p.euler[1],p.euler[2]));
@@ -717,8 +796,14 @@ void AnimationController::advanceMotions(double at){
         require(at-t.tick<=65536,"Turn catch-up exceeds history budget");
         while(t.tick<at){const auto end=std::min(at,t.tick+1.0);const auto p=localTransform(actor,t.tick);
             if(t.targetNode&&(t.duration<0||t.tick-t.at<t.duration)){
-                const auto frame=evaluateInternal(t.tick,nullptr);const auto& a=frame.hierarchy[actor];const auto& b=frame.hierarchy[*t.targetNode];
-                const auto yaw=std::atan2(b[12]-a[12],b[14]-a[14])+t.yawOffset;
+                float yaw=t.yawOffset;
+                if(attachmentParent(actor,t.tick)<0&&attachmentParent(*t.targetNode,t.tick)<0){
+                    const auto b=localTransform(*t.targetNode,t.tick).position;
+                    yaw+=std::atan2(b[0]-p.position[0],b[2]-p.position[2]);
+                }else{
+                    const auto frame=evaluateInternal(t.tick,nullptr);const auto& a=frame.hierarchy[actor];const auto& b=frame.hierarchy[*t.targetNode];
+                    yaw+=std::atan2(b[12]-a[12],b[14]-a[14]);
+                }
                 XMStoreFloat4(reinterpret_cast<XMFLOAT4*>(t.target.data()),XMQuaternionConjugate(XMQuaternionRotationRollPitchYaw(0,yaw,0)));
             }
             auto q=p.rotationDriven?XMQuaternionConjugate(XMQuaternionRotationRollPitchYaw(p.euler[0],p.euler[1],p.euler[2])):XMLoadFloat4(reinterpret_cast<const XMFLOAT4*>(p.rotation.data()));
@@ -778,12 +863,26 @@ void AnimationController::startWaypoints(double at,size_t actor){
     Vec3 previousDelta{};if(owner!=motionOwners_.end()&&owner->second.locomotion)previousDelta=owner->second.locomotion->velocity();
     if(!point.action.empty())requestMotionState(at,m.graph,{point.action,false,true,true,point.speed,{}});
     else require(owner!=motionOwners_.end()&&owner->second.locomotion,"Retained-gait path requires an active locomotion clip");
-    m.follower.start(p.position,std::atan2(matrix._31,matrix._33),previousDelta);m.tick=at;m.accumulated={};
+    m.follower.start(p.position,std::atan2(matrix._31,matrix._33),previousDelta);m.tick=at;m.accumulated={};m.suspended=false;
+}
+void AnimationController::suspendWaypoints(double at,size_t actor,bool hold){
+    require(actor<scene_.nodes.size(),"Invalid waypoint actor");advanceMotions(at);
+    const auto found=movements_.find(actor);
+    if(found==movements_.end())return;
+    auto& m=found->second;
+    if(!m.follower.active()||hold==m.suspended)return;
+    const auto& point=m.follower.current();
+    if(!m.follower.settling()&&!point.action.empty()){
+        // Use the same graph boundary/gesture queues as normal travel.
+        // Releasing resumes the current point's gait, never the first one.
+        requestMotionState(at,m.graph,{hold?"idle":point.action,false,!hold,true,hold?1.f:point.speed,{}});
+    }
+    m.suspended=hold;m.tick=at;m.accumulated={};
 }
 void AnimationController::stopWaypoints(double at,size_t actor){
     require(actor<scene_.nodes.size(),"Invalid waypoint actor");advanceMotions(at);const auto m=movements_.find(actor);
     if(m!=movements_.end()){const bool idle=m->second.follower.active()&&!m->second.follower.current().action.empty();
-        m->second.follower.stop();m->second.accumulated={};m->second.tick=at;
+        m->second.follower.stop();m->second.accumulated={};m->second.tick=at;m->second.suspended=false;
         if(idle){auto& owner=motionOwners_.at(actor);owner.rootTranslation=false;owner.rootRotation=true;
             if(owner.locomotion)owner.locomotion->travelPolicy(false,true);
             requestMotionState(at,m->second.graph,{"idle",false,false,true,1,{}});}}
@@ -866,11 +965,22 @@ Frame AnimationController::evaluate(double at)const{
     std::vector<LocalPose> local;auto frame=evaluateInternal(at,&local);aim_.apply(at,frame,local);return frame;
 }
 void AnimationController::updateAim(double at){if(!aim_.empty())aim_.update(at,evaluateInternal(at,nullptr));}
+Frame AnimationController::evaluateWithAimUpdate(double at){
+    if(aim_.empty())return evaluateInternal(at,nullptr);
+    // Solve the head targets against the unmodified hierarchy, then apply
+    // them to that same evaluation. Rebuilding the entire field for the
+    // aim pass costs a second skinning/pose traversal on every script tick.
+    std::vector<LocalPose> local;
+    auto frame=evaluateInternal(at,&local);
+    aim_.update(at,frame);
+    aim_.apply(at,frame,local);
+    return frame;
+}
 NodeAnimation AnimationController::nodeState(size_t i,double at)const{
     NodeAnimation state;state.ticks=animationTime(i,at);const auto &h=gates_[i];
         if(const auto found=tints_.find(i);found!=tints_.end()){
             const auto end=std::upper_bound(found->second.begin(),found->second.end(),at,[](double t,const Tint& v){return t<v.at;});
-            if(end!=found->second.begin())state.tint=(end-1)->value;
+            if(end!=found->second.begin())state.tint=(end-1)->sample(at);
         }
         const auto gate=std::upper_bound(h.begin(),h.end(),at,[](double t,const Gate &g){return t<g.at;});
         if(gate!=h.begin()){state.enabled=(gate-1)->visible;state.opacity=(gate-1)->opacity;
@@ -911,7 +1021,25 @@ LocalPose AnimationController::localTransform(size_t node,double at)const{
 }
 Frame AnimationController::evaluateInternal(double at,std::vector<LocalPose>* localPose)const{
     validTime(at);std::vector<NodeAnimation> states(scene_.nodes.size());
-    for(size_t i=0;i<states.size();++i)states[i]=nodeState(i,at);
+    // Only a handful of roots are positioned, attached or tinted by a
+    // script. The rest carry a clip clock (bones) or just the timeline
+    // (terrain). Walk the ordered overrides once instead of doing three
+    // tree searches and several empty-history queries for every node.
+    auto tint=tints_.begin();
+    auto parent=parents_.begin();
+    auto rotation=orientations_.begin();
+    const float timeline=timelineTime(at);
+    for(size_t i=0;i<states.size();++i){
+        const bool t=tint!=tints_.end()&&tint->first==i;
+        const bool p=parent!=parents_.end()&&parent->first==i;
+        const bool q=rotation!=orientations_.end()&&rotation->first==i;
+        if(t||p||q||!gates_[i].empty()||!positions_[i].empty()||!rotations_[i].empty()||!scales_[i].empty()){
+            states[i]=nodeState(i,at);
+            if(t)++tint;
+            if(p)++parent;
+            if(q)++rotation;
+        }else states[i].ticks=clocks_[i].empty()?timeline:animationTime(i,at);
+    }
     std::vector<MotionSample> motions;motions.reserve(motionHistory_.size());
     for(const auto &[root,history]:motionHistory_){const auto found=std::upper_bound(history.begin(),history.end(),at,[](double t,const MotionClock& c){return t<c.at;});
         if(found==history.begin()||!(found-1)->motion)continue;const auto& entry=*(found-1);const auto &motion=*entry.motion;

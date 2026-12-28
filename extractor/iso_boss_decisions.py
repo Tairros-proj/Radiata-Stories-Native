@@ -223,7 +223,7 @@ def decisions(src):
              (0x3d5ce0,0x3d5ce4,0x3d5f78,0x3d5d5c,0x3f3bb8,0x3dd0dc,0x3dd188,0x3dd3b4)]==
             [0x2c410009,0x102000a4,0x0260102d,0x0c048e7c,0x3dd0c0,0x00021042,0x46140000,0x4600a834],
             'Changed boss action or angle dispatch')
-    events={r['actor'] for *_,enemies in battles(src.disc) for r in enemies}
+    events={r['actor'] for _,_,setup,_,enemies in battles(src.disc) if setup['event_file']!=501 for r in enemies}
     selected={k&65535:(model,slot) for k,model,slot in road_fighters(src,ROAD_BATTLE)
               if k&65535 in events}
     # The goblin formation uses the ordinary field selector.

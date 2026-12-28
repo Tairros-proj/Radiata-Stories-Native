@@ -29,6 +29,9 @@ public:
     explicit CombatMapBoundary(const std::filesystem::path&);
     const auto& groups()const{return groups_;}
     CombatBoundaryCrossings crossings(CombatTargetPosition self,CombatTargetPosition target)const;
+    // Movement only. Sweep an actor's planar collision volume, preserving the
+    // requested height and any movement that can slide along a wall.
+    CombatTargetPosition sweep(CombatTargetPosition from,CombatTargetPosition to,float radius)const;
 private:
     std::vector<CombatBoundaryGroup> groups_;
     void validate()const;

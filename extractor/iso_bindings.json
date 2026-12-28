@@ -7401,7 +7401,7 @@
   "crlf": false,
   "refs": [
    "RADIATA_STORY_ROUTES_V2",
-   "8",
+   "11",
    "500 2 \"precombat\"",
    "500 3 \"postcombat\"",
    "500 4 \"trainee\"",
@@ -7409,7 +7409,10 @@
    "500 8 \"departure\"",
    "501 1 \"escort\"",
    "501 2 \"arrival\"",
-   "501 3 \"gate\""
+   "501 3 \"gate\"",
+   "502 1 \"summons\"",
+   "502 3 \"helencia\"",
+   "502 5 \"elfborder\""
   ],
   "type": "rules"
  },

@@ -23,8 +23,20 @@ from radiata_archive import member, members, unpack_asset
 
 def case(rows, value):
     """Resolve a switch marker before reading one actor's initialization."""
-    start, = (i+1 for i, (_, op, flags, _, w) in enumerate(rows)
-              if (op, flags, w) == (0xf0, 8, [value]))
+    # Marker seek 0x0d:0a resumes immediately after the seek on a miss.
+    # Accept only a verified fall-through into the first marker (possibly
+    # via a zero-distance jump). Never choose a numerically nearby case.
+    start = next((i+1 for i, (_, op, flags, _, w) in enumerate(rows)
+                  if (op, flags, w) == (0xf0, 8, [value])), None)
+    if start is None:
+        seeks = [i+1 for i, (_, op, f, _, w) in enumerate(rows)
+                 if op==13 and f==10 and w in ([1000],[1001])]
+        require(len(seeks)==1,'Unresolved actor selector')
+        i=seeks[0]
+        if i<len(rows) and rows[i][1:3]==(2,0) and rows[i][4]==[0]:
+            i+=1
+        require(i<len(rows) and rows[i][1:3]==(0xf0,8),'Unsupported actor selector fallback')
+        start=i+1
     end = next((i for i in range(start, len(rows)) if rows[i][1] == 0xf0), len(rows))
     return rows[start:end]
 
@@ -133,7 +145,7 @@ def spawns(disc):
                   if (op, f) == (0x4c, 0) and w[0] == 8)
         rows = list(commands(member(tasks, 99)))
         loads = {w[0]: (w[2] & 255, w[3] & 65535) for _, op, f, _, w in rows
-                 if (op, f) == (0x20, 1) and len(w) >= 4 and w[1] & 1 and w[0] & 65535 < 1500}
+                 if (op, f) == (0x20, 1) and len(w) >= 4 and w[1] & 1 and 1000 <= w[0] & 65535 < 1500}
         for i, (pc, op, flags, _, words) in enumerate(rows):
             if (op, flags) != (0x15, 1) or words[0] not in loads:
                 continue
@@ -799,7 +811,20 @@ def entry_actors(rows):
     return loads & starts
 
 
+def check_formation_models(roster, bindings):
+    # A zero roll admits every optional slot. At runtime monster instances
+    # are numbered per species in order of admission, starting at 100.
+    counts = {}
+    for enemy, _, _, variant, *_ in roster:
+        instance = counts.get(enemy, 100)
+        counts[enemy] = instance + 1
+        require((enemy | instance << 16, variant or 1) in bindings,
+                f'Missing road fighter {enemy}:{instance} model {variant or 1}')
+
+
 def road_encounters(disc, index):
+    from iso_scenes import ROAD_ENEMIES
+    bindings = set(ROAD_ENEMIES)
     @lru_cache(None)
     def airborne_speed(actor, model):
         from native_scene_assets import animation
@@ -866,6 +891,7 @@ def road_encounters(disc, index):
         music, identity, roster = 0, 0, []
         if params.get(1001):
             music, identity, roster = formation(list(commands(member(routines, 10))), params[1001])
+            check_formation_models(roster, bindings)
         records.append(((area, actor, model, *pose, flag, *schedule(task),
                          music, identity, len(roster), radius, arena), roster))
     out = [f'RADIATA_ROAD_ENCOUNTERS_V1 {len(records)}']

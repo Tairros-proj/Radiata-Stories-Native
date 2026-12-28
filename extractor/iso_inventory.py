@@ -189,11 +189,16 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]) -> None:
     with tempfile.TemporaryDirectory(prefix="ui-", dir=scratch) as tmp:
         command = ([sys.executable, "--inventory-worker"] if getattr(sys, "frozen", False)
                    else [sys.executable, "-B", str(Path(__file__).resolve())])
-        result = subprocess.run([*command, str(iso.resolve()), str(Path(tmp).resolve()), *sorted(wanted)],
-                                stdout=subprocess.DEVNULL, cwd=tmp,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if result.returncode:
-            raise RuntimeError(f"Menu and inventory conversion failed (exit code {result.returncode})")
+        args=[str(iso.resolve()), str(Path(tmp).resolve()), *sorted(wanted)]
+        if wanted.issubset(NEWGAME):
+            # Unlike the field exporters these two do not bind a workspace
+            # at import. Share the boot worker's direct disc reader.
+            worker(args)
+        else:
+            result = subprocess.run([*command,*args], stdout=subprocess.DEVNULL, cwd=tmp,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode:
+                raise RuntimeError(f"Menu and inventory conversion failed (exit code {result.returncode})")
         for name in sorted(wanted):
             target = output / name
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -8,7 +8,7 @@ import tempfile
 from native_disc_input import verified_image
 
 HERE = Path(__file__).resolve().parent
-DEST = HERE.parent / 'src/audio/lib'
+
 SOURCES = {
     'radiata_synthesis_kernel.cpp': 'generate_radiata_synthesis.py',
     'radiata_synthesis_tables.h': 'generate_radiata_synthesis_tables.py',
@@ -29,7 +29,10 @@ def generate(boot, name, generator):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('disc', type=Path, help='Supported US SLUS-21262 ISO or standalone CHD')
+    cli.add_argument('--output', type=Path, required=True)
     args = cli.parse_args()
+    DEST = args.output
+    DEST.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as scratch, verified_image(args.disc) as iso:
         boot = Path(scratch) / 'boot'
         with iso.open('rb') as image:

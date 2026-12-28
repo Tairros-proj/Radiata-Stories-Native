@@ -1,91 +1,65 @@
 # Radiata Stories Native
 
-An unofficial, work-in-progress Windows x64 port. This is a **playable preview**, not the full game. The download contains the native application and a local installer. **No game assets or disc image are included.** You need your own clean US copy of Radiata Stories (SLUS-21262) as a standalone **CHD v5 or uncompressed ISO**.
+An unofficial, work-in-progress Windows x64 port. The first story pass now reaches **Genius joining the party**. This is not the full game. Details along the way are still being refined, and you should expect a lot of bugs after the escort.
 
-## Install
+This repository contains source and conversion instructions, not game assets or a disc image. Use your own clean US SLUS-21262 disc image: an uncompressed ISO or a standalone CHD v5. Parent-dependent images and modified game data are not supported.
 
-1. Open the [latest release](https://github.com/Tairros-proj/Radiata-Stories-Native/releases/latest) and download the Windows x64 ZIP.
-2. Extract the entire ZIP to a writable folder. Open **Native**.
-3. Double-click **Extract Native Assets.cmd** and select your CHD or ISO, or drag the file onto that script. Wait for the installer to finish verifying and converting the data.
-4. Double-click **Launch Radiata Stories.cmd**. You no longer need the disc image to play this installation.
+## Install the Windows build
 
-Use 64-bit Windows 10/11, Direct3D 11 graphics, an audio output device, the Windows Gabriola font and at least **8 GB free for CHD** or **3 GB for ISO**. The installer runs locally. It automatically unpacks a CHD into temporary storage, verifies the decoded disc and removes the temporary image after conversion. Your original file is left unchanged. No emulator, PS2 BIOS, separate Python installation or development environment is required.
+1. Download the **Windows x64 ZIP** from the [latest release](https://github.com/Tairros-proj/Radiata-Stories-Native/releases/latest). The source archives are for building the game yourself.
+2. Extract the whole ZIP to a writable location. Open the **Native** folder and double-click **Launch Radiata Stories.cmd**.
+3. Choose your CHD or ISO. The game opens once the startup files are ready. Keep the image available while installation finishes in the background. If interrupted, relaunch and select the same disc image to resume.
 
-Supported CHDs contain a single DVD or gapless Mode 1 track. Multi-disc containers, parent-dependent CHDs, other regions and modified game data are not supported.
+Use 64-bit Windows 10/11 with Direct3D 11 graphics and an audio output device. Allow 8 GB of free space for CHD installation or 3 GB for ISO. The packaged build does not need an emulator, PS2 BIOS or separate Python installation. See [setup notes](extractor/asset_setup.txt).
 
 ## What works
 
-The story is playable through Earth Valley, stopping before the Escort Mission. This is not a complete playthrough of Radiata Stories. The full party roster is available for testing via **F8**, not through normal story recruitment. Equipment and most item effects are implemented. Visuals, timing and combat behavior are still being compared with the original game.
-
-See [controls and current limitations](launcher/README.txt) and the [custom artwork guide](launcher/ASSET%20GUIDE.txt). For a playable download, choose the **Windows x64** ZIP; GitHub's source archives are for building the game yourself.
+The story includes Earth Valley, the escort back to the castle and the next mission through Genius joining. The full party roster is available for testing via **F8**, not through normal story recruitment. Equipment and most item effects are implemented. See [controls and walkthrough notes](launcher/README.txt).
 
 ## Files and repairs
 
-- Keep the entire **Native** folder together. The installer verifies its input and checks the generated files against the package manifest.
-- Run **Extract Native Assets.cmd** again to restore missing files. It stops if existing files have changed. Back them up and move them out of **data/Original** before retrying.
-- Put replacements in **data/Custom** using the same relative paths. See **ASSET GUIDE.txt** for details.
-- Back up **saves** and **settings.txt** before changing installations. Do not redistribute your disc image or the generated game data.
+- Keep the entire **Native** folder together. Once installation finishes, you no longer need the image to play.
+- Run **Extract Native Assets.cmd** to install everything before playing or restore missing files. Do not run both installers at once. Back up changed files and move them out of **data/Original** before retrying.
+- Put replacements in **data/Custom** using the same relative paths. See the [custom artwork guide](launcher/ASSET%20GUIDE.txt).
+- Back up **saves** and **settings.txt** before changing installations. Do not redistribute your disc image or generated game data.
 
 ## Build from source
 
-Use a short writable path on Windows. Install Visual Studio with the x64
-desktop C++ workload, Windows SDK, CMake with the Visual Studio generator,
-Python 3.10 x64 and the Windows Gabriola font. The reference build used VS 2026.
-Supply the following development libraries separately:
+Use Windows x64, Visual Studio with the desktop C++ workload and Windows SDK, CMake with the corresponding Visual Studio generator, and 64-bit Python 3.12. The reference build uses Visual Studio 2026 and CMake 4.5.1. Supply these SDKs separately:
 
 - SDL3 3.4.18: Windows x64 shared SDK with its CMake configuration.
 - FFmpeg x64 shared SDK: headers under include and DLLs and import libraries
   under bin. See the [reference SDK](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/n7.1-241205) (LGPL shared amd64). Reference versions: avcodec 61, avformat 61, avutil 59,
   swresample 5 and swscale 8.
 - raylib 5.5: headers and a Release x64 static raylib.lib.
-- **FriBidi for Windows x64** (tested with 1.0.14): obtain
-  `libfribidi-0.dll` from a trusted Windows x64 FriBidi distribution. Add
-  its containing folder to PATH **before starting Python**. Pillow uses
-  FriBidi through RAQM to render four profile labels. Installing Pillow
-  alone does not supply this DLL on Windows. It is only needed at build time.
-- Put the libchdr source tree (rtissera/libchdr commit
-  [72db197125ab29f1ef3bec4066884ec0e10851c8](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8)) in deps/libchdr.
-  It supplies both the CHD reader and miniz. For ISO only you can instead
-  pass --miniz with the directory containing miniz 3.1.2's miniz.c and miniz.h.
+- libchdr source at [72db197125ab29f1ef3bec4066884ec0e10851c8](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) including the bundled miniz 3.1.2.
 
-In a fresh Python environment, from this folder in PowerShell, adjust the paths:
+From the source directory in PowerShell, adjust the paths:
 
 ```powershell
-python -m pip install Pillow==10.4.0 numpy==2.2.6
-$env:PATH = 'C:\deps\FriBidi;' + $env:PATH
-python -B build.py --check-labels
+py -3.12 -m venv ..\build\venv
+$python = '..\build\venv\Scripts\python.exe'
+& $python -m pip install -r requirements.txt
+& $python -B build.py 'D:\Discs\Radiata Stories (USA).chd' `
+  --sdl3 'C:\deps\SDL3\cmake' `
+  --ffmpeg 'C:\deps\ffmpeg' `
+  --raylib 'C:\deps\raylib\src' `
+  --raylib-lib 'C:\deps\raylib\lib\raylib.lib' `
+  --libchdr 'C:\deps\libchdr'
 ```
 
-Replace `C:\deps\FriBidi` with the directory containing `libfribidi-0.dll`.
-This PATH change applies to the current PowerShell session only. The check
-renders all four labels in memory with the Windows Gabriola font and verifies
-their SHA-256 hashes. It needs no game disc or C++ tools. If it fails, check
-the DLL architecture, font and Pillow version before continuing.
+Use `--cmake` for a custom cmake.exe path. The default is one build job. `--jobs`, `--build-dir` and `--output` are optional. The compiler cache and two disc-derived codec sources go to **../build/cmake**. The application and its self-contained installer go to **../Native**. Choose a new output folder each time; the build refuses to replace an existing installation. Never commit or distribute generated game data.
 
-Run the build in the **same PowerShell session**. The check also runs
-automatically before compilation or disc extraction for both CHD and ISO:
+The build verifies the image for codec generation, compiles the game and converter helpers, packages the installer and checks recipe coverage. It does not launch the game or prepare the playable asset tree.
 
-```powershell
-python -B build.py 'D:\Discs\Radiata Stories (USA).iso' `
-  --sdl3 'C:\deps\SDL3\cmake' --ffmpeg 'C:\deps\ffmpeg' `
-  --raylib 'C:\deps\raylib\src' --raylib-lib 'C:\deps\raylib\build\raylib\Release\raylib.lib'
-```
-
-Use your own supported US SLUS-21262 ISO or standalone v5 CHD. Reserve at
-least 12 GB of free working space. If CMake is not on PATH use --cmake
-with the full path to cmake.exe. The script builds the required programs,
-converts the disc data, and verifies both application and asset checksums
-before creating **Native**. Run **Native/Launch Radiata Stories.cmd**.
-Use --output with a new folder to build another copy. It will not overwrite
-an existing installation. The disc and Python are not used during play.
+The build includes the x64 C++ runtime from the chosen Visual Studio installation. If it is not discovered, pass `--vc-redist` with the path to its x64 `Microsoft.VC*.CRT` folder.
 
 ## Source layout
 
 - **src/native_frontend** — game entry point, controls, menus, field and battle logic.
 - **src/native_scene** and **src/native_renderer** — scene playback, animation,
   combat simulation, geometry, shaders and Direct3D presentation.
-- **src/audio** — media codecs. Two synthesis files are generated locally from
-  the verified disc during the build and excluded from version control.
+- **src/audio** — media codecs. Generated codec files stay in the build directory.
 - **extractor** — conversion modules, path and checksum catalogs, and CHD helper.
 - **launcher** — Windows integrity check and launch scripts.
 

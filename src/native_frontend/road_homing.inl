@@ -47,6 +47,34 @@ void RoadBattle::launchGift(size_t i,const Homing& rule,const PartyActions::Move
     gifts_.push_back({&rule,target,socket(other,rule.aim),at,rule.speed,yaw,rule.elevation,
                       int(move.effect(26)),visual,tick_});
 }
+// Jack 7/20, task 8: create one 4099 per living recipient, following
+// HandBox_L. Child tasks 1,2,3,5,6 share the support flight controller.
+// The launcher owns the debit, not the individual child contacts.
+bool RoadBattle::launchMedicine(unsigned id,unsigned actor){
+    auto rule=std::find_if(homing_.begin(),homing_.end(),[](const auto& row){return row.second.child==4099;});
+    if(rule==homing_.end())return false;
+    const auto& p=bodies_.front();
+    const auto hand=socket(p,"HandBox_L");
+    if(hand==size_t(-1))return false;
+    const auto& pose=collisionFrame().nodes.at(hand).world;
+    const Point at={pose[12],pose[13],pose[14]};
+    const bool analysis=medicine_.analysis(id);
+    auto s=snapshot();
+    if(analysis){
+        if(actor<allies_||actor>=bodies_.size()||!bodies_[actor].live.hp||bodies_[actor].fade||
+           !medicine_.debitBattle(s,id))return false;
+    }else if(!medicine_.launchMedicine(s,id,actor))return false;
+    s.companions=save_.companions;save_=std::move(s);
+    const auto& r=rule->second;
+    for(size_t i=analysis?actor:0;i<(analysis?size_t(actor)+1:partySize_);++i){
+        const auto& b=bodies_[i];
+        if(!b.live.hp||b.fade||(!analysis&&!medicine_.party(id)&&b.info.actor!=actor))continue;
+        const auto yaw=angle(at,b.pos);
+        const auto visual=effects_.cast(r.child,tick_,at,yaw,true);
+        gifts_.push_back({&r,i,socket(b,r.aim),at,r.speed,yaw,r.elevation,0,visual,tick_,id});
+    }
+    return true;
+}
 void RoadBattle::advanceGifts(bool finish){
     std::erase_if(giftsFx_,[&](const AllyLight& fx){
         const auto& target=bodies_[fx.target];
@@ -96,9 +124,16 @@ void RoadBattle::advanceGifts(bool finish){
         // 2e92dc/2e9450: 26 adds the signed low half directly to S.
         // Unlike 27, there is no percentage calculation. A zero upper
         // half means no deadline (2e521c). Never alter the save roster.
-        target.supportStrength=std::max(target.supportStrength,f.additive);
+        if(f.medicine&&medicine_.analysis(f.medicine)){
+            bag_={};bag_.stacks.push_back({f.medicine,1,true});
+            inspect(f.target);menuSound(1);input_.reset();
+        }else if(f.medicine)applyMedicine(f.medicine,target.info.actor,true);
+        else target.supportStrength=std::max(target.supportStrength,f.additive);
         const auto flash=effects_.track(f.visual,tick_,target.pos,target.yaw,true,true,0,0,true);
-        const auto stars=effects_.cast(r.arrival,tick_,target.pos,target.yaw,true,r.actor);
+        // Item child tasks 5 (protection/recovery) and 6 (analysis) do
+        // not load the second sparkle actor used by the HP/cure rows.
+        const auto stars=f.medicine&&(medicine_.analysis(f.medicine)||medicine_.recoveryTicks(f.medicine)||medicine_.protection(f.medicine))?
+            0:effects_.cast(r.arrival,tick_,target.pos,target.yaw,true,f.medicine?0:r.actor);
         if(flash)giftsFx_.push_back({f.target,flash,tick_+r.burstDuration});
         if(stars)giftsFx_.push_back({f.target,stars,tick_+r.arrivalDuration});
         return true;

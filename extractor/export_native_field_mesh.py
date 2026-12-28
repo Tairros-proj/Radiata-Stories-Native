@@ -32,10 +32,12 @@ def weld_landings(records):
     # A complete edge can also have one exactly shared endpoint and a
     # small height residual at the other (Earth Valley RLF2 2ce4/4398,
     # 0.20056 units). Require reversed identical XZ endpoints, a shared
-    # 3D anchor, and opposite interiors; never join stacked or offset paths.
+    # 3D anchor, and opposite interiors. A separate constant-offset case
+    # below needs a chain of at least two full matching edges.
     seams = {}
     borders = {}
     pairs = {}
+    steps = {}
     for group, kind, _, points in records:
         if kind:
             continue
@@ -47,6 +49,12 @@ def weld_landings(records):
                         and max(abs(u[1]-d[1]), abs(v[1]-c[1])) <= .25):
                     seams[u] = seams.get(d, d)
                     seams[v] = seams.get(c, c)
+                # On the Cuatour approach the neighboring local origins
+                # leave a uniform one-unit step over a multi-edge border.
+                # A single coincident edge is not proof of a shared path.
+                dy = u[1]-d[1]
+                if other != group and cross*turn > 0 and abs(dy)==1 and v[1]-c[1]==dy:
+                    steps.setdefault((group,other,dy),[]).append((u,v,c,d))
             borders.setdefault((u[::2], v[::2]), []).append((group, u, v, cross))
             a, b = sorted((u, v))
             key = tuple(math.floor(x) for x in a)
@@ -57,6 +65,18 @@ def weld_landings(records):
                             seams[a] = seams.get(c, c)
                             seams[b] = seams.get(d, d)
             pairs.setdefault((key[0], key[2]), []).append((group, (a,b)))
+    for chain in steps.values():
+        # Both sides must be unambiguous perimeter edges, not internal
+        # joins or a projection through another storey. The same pair of
+        # groups must share an adjacent edge and the same height offset.
+        edges = [(u,v,c,d) for u,v,c,d in chain
+                 if len(borders[u[::2],v[::2]])==len(borders[v[::2],u[::2]])==1]
+        starts = {u for u,_,_,_ in edges}
+        ends = {v for _,v,_,_ in edges}
+        for u,v,c,d in edges:
+            if u in ends or v in starts:
+                seams[u] = seams.get(d,d)
+                seams[v] = seams.get(c,c)
     canonical = {}
     def vertex(v):
         v = seams.get(tuple(v), tuple(v))
@@ -173,3 +193,21 @@ def export(data, map_id):
     for row in entries + links + triangles:
         lines.append(' '.join(format(x, '.9g') if isinstance(x, float) else str(x) for x in row))
     return ('\n'.join(lines)+'\n').encode('ascii')
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('resources', type=Path)
+    cli.add_argument('output', type=Path)
+    cli.add_argument('maps', type=int, nargs='+')
+    args = cli.parse_args()
+    files = []
+    for map_id in args.maps:
+        data = (args.resources/f'file-{206+map_id:04d}.bin').read_bytes()
+        logical = f'Config/field-{map_id}-mesh.txt'
+        out = args.output/logical
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(export(data, map_id))
+        files.append(logical)
+    (args.output/'manifest.json').write_text(json.dumps(dict(files=files))+'\n')
+    print('Exported', files)

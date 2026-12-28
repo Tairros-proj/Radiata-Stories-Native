@@ -4,23 +4,6 @@
 #include <iomanip>
 #include <stdexcept>
 namespace radiata::frontend {
-namespace {
-bool speechGlyphs(const scene::DialogueLayout& page,size_t before,size_t now){
-    // 2b92b0 passes the font, bank and decoded glyph to 2f1350. In the
-    // field's Latin font, resource 26 slots 0..72 are punctuation; 73+
-    // are digits and letters. The two RMF-local glyphs bypass that test.
-    // Layout codepoints retain the curly quote (slot 17) and distinguish
-    // the local dash from the ordinary hyphen. Don't inspect UTF-8 bytes.
-    const auto& glyphs=page.glyphs;
-    auto g=std::upper_bound(glyphs.begin(),glyphs.end(),before,
-        [](size_t i,const scene::DialogueGlyph& glyph){return i<glyph.endByte;});
-    for(;g!=glyphs.end()&&g->endByte<=now;++g){
-        const auto c=g->code;
-        if((c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c==0x2014||c==0x266a)return true;
-    }
-    return false;
-}
-}
 FieldDialogue::FieldDialogue(const AssetProfiles& a,FieldPlayer& field,StoryPlayer& player,SceneAudio& sound,const BitmapFont& font,const gpu::TextureAssets& panels)
 :field_(field),audio_(*player.audio()),sound_(sound),faces_(player.fieldFaces()),markers_(player.speechMarkers()),mode_(player.dialogueMode()),
  font_(font),outline_(panels.find("dialogue/outline")),art_(font,panels),
@@ -120,12 +103,18 @@ bool FieldDialogue::advance(uint64_t tick,bool confirm){
         if(!timeline_.busy())faces_.endSpeech(speaking_);
         else if(voiced_){
             if(const auto speech=audio_.speech())faces_.speech(speaking_,markers_.sample(speech->key,speech->frames)!=0);
-        }else if(now.size()>before&&speechGlyphs(layout_.page(timeline_.page()->id),before,now.size()))
-            faces_.speech(speaking_,true);
+        }else if(now.size()>before)faces_.speechText(speaking_,layout_.page(timeline_.page()->id),before,now.size());
     }
     // Never forward a reveal press to a subsequent page or the world.
     if(busy)return !timeline_.busy();
     return (!field_.cue()||field_.showingWallet())&&confirm;
+}
+void FieldDialogue::cancel(){
+    timeline_.cancel();
+    windows_.cancel();
+    if(!speaking_.empty())faces_.endSpeech(speaking_);
+    sound_.stopEffects(callTag,UINT32_MAX);
+    // sync() after the event commit releases the inset and expressions.
 }
 void FieldDialogue::sync(uint64_t tick){
     if(timeline_.busy())return;
@@ -168,7 +157,7 @@ void FieldDialogue::sync(uint64_t tick){
         const float y=window.y==-32768?92.f:float(window.y);
         windows_.open(tick,{name,scene::WindowSide::Left,-300.f,y*448/480,speaker.character,speaker.variant});
     }
-    // A task-4/5 call accompanies the first window only. It is not an RMF
+    // A task-4/5 call accompanies the first window of a request only. It is not an RMF
     // line: it must neither suppress text in voice-only mode nor own a wait.
     // Start here, including cues activated outside move() by a menu or win.
     if(mode_!=scene::DialogueMode::TextOnly&&!field_.page()){

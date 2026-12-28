@@ -19,10 +19,10 @@ RETAIL_ID = ('a2fad0c752c51ac693c32852d6d2223c09bd2456', 0x76870ee5)
 TOC_SHA256 = '7a8456de98f14b5bdffe0c165a7f003c1cc72c0263c4777565715c3c711aeb12'
 
 
-def digest(path):
+def digest(path, *, block_size=4*1024*1024):
     sha = hashlib.sha256()
     with Path(path).open('rb') as f:
-        for block in iter(lambda: f.read(4*1024*1024), b''):
+        for block in iter(lambda: f.read(block_size), b''):
             sha.update(block)
     return sha.hexdigest()
 
@@ -41,18 +41,56 @@ def retail_identity(path):
 class Disc:
     def __init__(self, iso, *, verify=False):
         self.path = Path(iso).resolve(strict=True)
-        if not self.path.is_file() or self.path.stat().st_size != DISC_BYTES:
+        self._chd = None
+        self._owns_reader = False
+        if self.path.is_file() and self.path.suffix.lower()=='.chd':
+            from chd_reader import ChdReader, borrowed_reader
+            self._chd = borrowed_reader(self.path)
+            if self._chd is None:
+                self._chd = ChdReader(self.path)
+                self._owns_reader = True
+        elif not self.path.is_file() or self.path.stat().st_size != DISC_BYTES:
             raise ValueError(f'Expected uncompressed US SLUS-21262 ISO ({DISC_BYTES:,} bytes)')
+        try:
+            self._validate(verify)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._owns_reader:
+            self._chd.close()
+
+    def _validate(self, verify):
         pvd = self._read(16*2048, 2048)
         toc = self._read(TOC_OFFSET, TOC_BYTES)
         if (pvd[1:6] != b'CD001' or pvd[40:72].rstrip(b' ') != b'RADIATA'
                 or hashlib.sha256(toc).hexdigest() != TOC_SHA256):
             raise ValueError('Not the supported RADIATA US disc: volume or resource table mismatch')
-        if verify and digest(self.path) not in SUPPORTED_IMAGES and retail_identity(self.path) != RETAIL_ID:
-            raise ValueError('Unexpected disc checksum. Use a supported US SLUS-21262 CHD or ISO.')
+        if verify:
+            if self._chd is None:
+                accepted = digest(self.path) in SUPPORTED_IMAGES or retail_identity(self.path)==RETAIL_ID
+            else:
+                # Hash the normalized image, never the compressed container
+                # or its self-reported header hash. No temporary ISO needed.
+                import zlib
+                sha = hashlib.sha256()
+                retail = hashlib.sha1(usedforsecurity=False)
+                crc = 0
+                chunk = 4*1024*1024
+                for offset in range(0,DISC_BYTES,chunk):
+                    block = self._read(offset,min(chunk,DISC_BYTES-offset))
+                    sha.update(block)
+                    retail.update(block)
+                    crc = zlib.crc32(block,crc)
+                accepted = sha.hexdigest() in SUPPORTED_IMAGES or (retail.hexdigest(),crc)==RETAIL_ID
+            if not accepted:
+                raise ValueError('Unexpected disc checksum. Use a supported US SLUS-21262 CHD or ISO.')
         self.entries = parse_toc(toc, TOC_OFFSET, DISC_BYTES)
 
     def _read(self, at, count):
+        if self._chd is not None:
+            return self._chd.read(at, count)
         with self.path.open('rb') as f:
             f.seek(at)
             data = f.read(count)

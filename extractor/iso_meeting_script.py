@@ -132,13 +132,13 @@ class MeetingCompiler(EventCompiler):
         if op == 0x75 and f in (0x41, 0x82):
             if f == 0x41:
                 require(w[0] == 0x600000 and w[3:] == [9900], 'Unexpected knock audio owner')
+                owner = self.actor(w[3])
             else:
                 socket = name_at(struct.pack('<4I', *w[3:]), 0)
                 require(w[0] == 0x800000 and socket in self.nodes[str(self.background)],
                         'Missing door sound owner')
-            # Both sources are in front of the listener; common SE cues use
-            # centered pan until the scene mixer accepts spatial sources.
-            return service('sound_effect', 0x280000, w[1], w[2], 64)
+                owner = self.nodes[str(self.background)][socket]
+            return service('sound_at#'+owner, 0x280000, w[1], w[2])
         if op == 0x2d and f == 1 and w[1] in (0x11093, 0x1309b):
             require(w[2] == w[4] == 0 and w[5:] == [self.point], 'Changed marker turn')
             yaw = (math.atan2(self.target[0]-self.origin[0], self.target[2]-self.origin[2])

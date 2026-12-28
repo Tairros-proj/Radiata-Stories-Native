@@ -59,13 +59,14 @@ Vec3 transformed(Vec3 value,DirectX::FXMMATRIX world,bool position){
     XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(value.data()),position?XMVector3TransformCoord(v,world):XMVector3TransformNormal(v,world));return value;
 }
 struct BirthSettings {
-    Vec3 box,cone;
+    Vec3 box,cone,spread;
     float radial,vertical,scale;
     std::optional<Vec3> color;
-    BirthSettings(const Emitter& e,const Frame& frame):box(e.box),cone(e.velocity.mean),radial(e.velocity.mean[0]),vertical(e.velocity.mean[1]),scale(e.scale.mean[0]){
+    BirthSettings(const Emitter& e,const Frame& frame):box(e.box),cone(e.velocity.mean),spread(e.velocity.spread),radial(e.velocity.mean[0]),vertical(e.velocity.mean[1]),scale(e.scale.mean[0]){
         for(const auto& v:frame.birthControls)if(v.node==e.node){
             if(v.property==Property::BirthExtent)box.at(v.axis)=v.value;
-            else if(v.property==Property::BirthCone)cone.at(v.axis)=v.value;
+            else if(v.property==Property::BirthCone||v.property==Property::BirthVelocity)cone.at(v.axis)=v.value;
+            else if(v.property==Property::BirthSpread)spread.at(v.axis)=v.value;
             else if(v.property==Property::BirthRadialSpeed)radial=v.value;
             else if(v.property==Property::BirthVerticalSpeed)vertical=v.value;
             else if(v.property==Property::BirthScale)scale=v.value;
@@ -203,7 +204,12 @@ ParticleBirth makeBirth(const Scene &scene,const Emitter &e,const BirthSettings&
         const float factor=radius>0?(1/radius+.01f*radius*e.velocity.mean[2])*speed:0;
         velocity={origin[0]*factor,origin[1]*factor,origin[2]*factor};
         if(e.velocity.mode==7)velocity[1]=settings.vertical+e.velocity.spread[1]*(random.unit()-.5f);
-    }else velocity=random.draw(e.velocity);
+    }else{
+        auto distribution=e.velocity;
+        distribution.mean=settings.cone;
+        distribution.spread=settings.spread;
+        velocity=random.draw(distribution);
+    }
     // Constructor 1fc3f0 multiplies LOCAL velocity by acceleration.mean.
     // Its spread is unused; coordinate-space transforms happen afterwards.
     Vec3 acceleration;

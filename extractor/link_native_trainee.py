@@ -78,11 +78,11 @@ class TraineeCompiler(EventCompiler):
                 mode,key,gain,pan,*_=cue['operands']
                 require(mode==(0x880000 if ambient else 0x280000) and gain>>16 in (0,12),'Changed map sound policy')
                 if cue['flags']==130:
-                    # Named-source clock tick: preserve source gain, center
-                    # pan until the mixer gains moving 3-D audio anchors.
-                    require(struct.pack('<4I',pan,*_).split(b'\0')[0]==b'Cylinder01','Unknown positional source')
-                    self.approx.append([at,'centered clock sound',self.background,key])
-                    pan=64
+                    label=struct.pack('<4I',pan,*_).split(b'\0')[0].decode('cp932')
+                    owner=self.nodes[str(self.background)].get(label)
+                    require(owner and ambient,'Unknown positional map sound')
+                    linked.append(ins('service','sound_at#'+owner,[0x890000,key,gain&65535]))
+                    continue
                 linked.append(ins('service','sound_effect',[0x890000 if ambient else 0x290000,key,gain&65535,pan]))
             if self.effects:linked.append(ins('service','effect_bank',[self.effects]))
             return seq(*linked)
@@ -120,6 +120,11 @@ class TraineeCompiler(EventCompiler):
             # A yaw-only target or release with zero yaw offset.
             require(w[2]==0,'Nonzero yaw offset')
             return adjusted(w[0],w[1]&~0x80,*w[3:])
+        if op==0x44:
+            activate=super().one(c)
+            rgb=self.map_sources(self.background)['environment_colour']
+            activate[-1]['batch']=True
+            return seq(*activate,ins('service','fog_colour',[rgb,rgb,0]))
         if op==0x47 and not w and f in (0,1):
             return seq(ins('enable',f'Map/{self.background}',[1-f,0]))
         if op==0x47 and f==65 and len(w)==4:
@@ -127,13 +132,12 @@ class TraineeCompiler(EventCompiler):
             matches=[n for k,n in self.nodes[str(self.background)].items() if k.startswith(name)]
             return seq(*(ins('enable',n,[0,0]) for n in matches)) if matches else seq(ins('noop'))
         if op==0x4d and f==0 and w[0]==10 and len(w)==5:
-            # Environment dim in Jack's held reaction shot. Current native
-            # map tint is instantaneous; carry the duration in the audit.
-            self.approx.append([at,'map tint ramp',w[1]])
-            return seq(ins('tint',f'Map/{self.background}',numbers=[number(a) for a in w[2:]]+[1]))
-        if op==0x59 and f==224 and w[0]==0:
-            self.approx.append([at,'reserved lens parameter 14',w])
-            return seq(ins('noop'))
+            return seq(ins('tint',f'Map/{self.background}',[w[1]],[number(a) for a in w[2:]]+[1]))
+        if op==0x59 and f==224 and len(w)==2:
+            duration=number(w[1])
+            require(-1<=duration<=65535 and duration==int(duration),'Invalid fog colour duration')
+            return service('fog_colour',self.map_sources(self.background)['environment_colour'],
+                           w[0]&0xffffff,int(duration))
         if op==3 and w==[327686,96]:
             return seq(ins('wait_motion',self.actor(w[1])),ins('wait_turn',self.actor(w[1])))
         if op==3 and w[0]==7 and w[1] in (720896,983040,196608):

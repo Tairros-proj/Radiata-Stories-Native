@@ -11,20 +11,35 @@ DUEL_CATALOG = 'Config/duel-casts.txt'
 SUPPORT = 'Config/party-homing.txt'
 # Port bindings. Slots 2/3 are the flight and burst in the shared projectile
 # script; 4136 has no renderable model, only its independently positioned FX.
-FLIGHT = (4018, 4020, 4023, 4025, 4028, 4052, 4245, 4266)
+FLIGHT = (4018, 4020, 4023, 4025, 4028, 4052, 4244, 4245, 4266)
+# These shots carry their individual transform in the flight schedule,
+# shared by the hit volume and the tracked visual, not in the cast asset.
+VOLLEYS = {(1159,26,4244)}
 CLIPS = {a: (2, 0 if a == 4028 else 3) for a in FLIGHT}
 CLIPS.update({4078: (1, 2), 4097: (1, 0), 4045: (1, 0), 4046: (3, 0), 4070: (1, 0)})
 CLIPS.update({4026:(1,2), 4074:(1,2), 4084:(1,0), 4246:(1,0)})
 CLIPS.update({4034:(1,3),4043:(1,0),4050:(1,0)})
+CLIPS.update({4077:(1,0)})
 CLIPS.update({4068:(1,0),4072:(1,2),4099:(1,2)})
+# Condition controllers spawn their effect directly, not via a weapon
+# motion. Paralyze's onset follows the affected actor's LOOK socket.
+AILMENT_CLIPS = {4003: (1, 0)}
+CLIPS.update(AILMENT_CLIPS)
 UTILITY_SPRITES=(4068,4072)
 CAST_PARTICLES = (4026,4043,4074,4084)
 # 4046/1 is already produced by the duel recipe. The visible launch is
 # separate from the 4046/3 secondary visual on Baade's invisible projectile.
 SUPPORT_CLIPS = {62<<16|4043:(5,0)}
-OWNER_CLIPS = {1046<<16|4046:(1,0), 1156<<16|4020:CLIPS[4020], **SUPPORT_CLIPS}
+# These fighters share the projectile's clips, not its launch anchor. Read
+# each owner's transform from its own motion, keeping the generic row intact.
+OWNER_CLIPS = {1046<<16|4046:(1,0),
+               1054<<16|4084:CLIPS[4084],
+               **{owner<<16|4020:CLIPS[4020] for owner in (210,211,1156)},
+               **SUPPORT_CLIPS}
 DUEL_CLIPS = {4020:CLIPS[4020], 4021:(2,3), 4046:(1,0), 4071:(1,0), 4266:CLIPS[4266]}
+DUEL_CLIPS.update({4028:CLIPS[4028],4050:CLIPS[4050],4084:(2,0)})
 OFFSETS = {
+    4003: (0x400, 0x1380),
     4018: (0x4000, 0x4700, 0x5080),
     4020: (0x1580, 0x2300),
     4023: (0x7980, 0x300, 0x4d80),
@@ -41,10 +56,12 @@ OFFSETS = {
     4072: (0x300,0x2380),
     4070: (0x1a00,),
     4074: (0x300,0x1e80),
+    4077: (0x300,),
     4078: (0x300,),
     4084: (0x2e00, 0x9180),
     4097: (0x1b80, 0x8700, 0xe100),
     4099: (0x300,),
+    4244: (0x300, 0x4300),
     4245: (0xb00, 0x6f80, 0x5400),
     4246: (0x600,),
     4266: (0x480,0x2a80),
@@ -55,6 +72,7 @@ MATERIALS = {
     for a, offsets in OFFSETS.items() for off in offsets
 }
 DUEL_OFFSETS = {4020:OFFSETS[4020], 4021:(0x480,0x1e80,0x2b80), 4046:OFFSETS[4046], 4071:(0x1000,),4266:OFFSETS[4266]}
+DUEL_OFFSETS.update({a:OFFSETS[a] for a in (4028,4050,4084)})
 DUEL_MATERIALS = {
     f'actor-{a:05d}-model-01/member-0001/decoded-0000/embedded-fis-{off:08x}':
     f'Textures/Mission/actor-{a:05d}-model-01/material-{off:08x}.png'
@@ -193,6 +211,7 @@ def cast_birth_controls(obj):
                 else:e[field][part]=keys[0][1]
                 continue
             if kind==0x70 and e['velocity']['mode']==2:lane=axis
+            elif kind in (0x70,0x72) and e['velocity']['mode']==1:lane=(9 if kind==0x70 else 12)+axis
             elif kind==0x60 and e['source_modes']['shape'] in (7,8):lane=3+axis
             elif kind==0x70 and e['velocity']['mode']==7:lane=6
             elif kind==0x74 and e['velocity']['mode']==7:lane=7
@@ -317,6 +336,8 @@ def placements(src, duel=False):
             and setup[0x2d][:2]==[9962,0x131c9], 'Unknown two-handed placement')
     seen[4266]=(*floats(setup[0x30][2:]),*floats(setup[0x32][-3:]),*floats(setup[0x2d][2:5]),0,0,0,0)
     if not duel:
+        for actor in AILMENT_CLIPS:
+            seen[actor]=(0,0,0, 1,1,1, 0,0,0, 0,0,0,0)
         owner,_,_,child,received,*_=support_flight(src)
         seen[child]=(0,0,0,1,1,1,0,0,0,0,0,0,0)
         seen[owner<<16|received]=(0,0,0,1,1,1,0,0,0,0,owner,0,0)
@@ -334,6 +355,8 @@ def placements(src, duel=False):
                 song[0x48]==(0x23,[7,0x3000000+selection[4043][0]]) and
                 song[0x54]==(0xd1,[9953]),'Changed recovery order attachment')
         seen[4043]=(0,0,0,1,1,1,0,0,0,0,0,0,0)
+        extra.setdefault(68,[]).append(13)
+    if 4028 in selection:
         burst = _effect_commands(src,4028)
         require(burst[0xb0]==(0x20,[4050,17,65537,0x11401]) and burst[0xdc]==(0x30,[9962,0]) and
                 burst[0xe8]==(0x2d,[9962,0x131c9,0,0,0,0x40490fdb,0]) and
@@ -341,9 +364,8 @@ def placements(src, duel=False):
                 burst[0x108][0]==0x32 and burst[0x108][1][:4]==[9962,0xa0000800,0,0x746f6f52],
                 'Changed projectile burst placement')
         seen[4050]=(0,0,0,*floats(burst[0x108][1][-3:]),0,0,0,0,0,0,0)
-        for actor,clip in extra_strikes(src):
-            extra.setdefault(actor,[]).append(clip)
-        extra.setdefault(68,[]).append(13)
+    for actor,clip in extra_strikes(src):
+        extra.setdefault(actor,[]).append(clip)
     fighters = road_fighters(src,DUEL if duel else ROAD_BATTLE)
     for actor, slot in sorted({(key & 65535, slot) for key, _, slot in fighters if not duel or key >> 16}):
         bank = src.component(actor, 3, slot)
@@ -396,16 +418,19 @@ def placements(src, duel=False):
                 detach = next((r['frame_marker'] for r in rows[i+1:] if
                                r['opcode'] == 0x2a and r['operands'] == [9962,0]), 0)
                 off = floats(pos[2:]) if len(pos) == 5 else (0,0,0)
-                if keyed and kind==17:
+                anchored = keyed and kind==17 and pos[:2]==[9962,0x10000]
+                if anchored:
                     # Twin ground bursts: native receives the actual launch
                     # point from each independently placed RoadVolume.
                     off = (0,0,0)
                 rot = floats(block[0x2d][2:5])
+                if (actor,clip,a) in VOLLEYS:
+                    off = rot = (0,0,0)
                 if duel:
                     rot = (*rot[:2], -rot[2])
                 # Standalone layers are motion-triggered, not tied to the
                 # lifetime of an invisible or short-range contact tracker.
-                standalone = kind == 17 and not keyed and a not in (4078, 4097)
+                standalone = kind == 17 and not anchored and a not in (4078, 4097)
                 if standalone and a in CAST_PARTICLES and selection[a][1]:
                     require(any(r['opcode']==0x23 and r['frame_marker']==detach and
                                 r['operands']==[9953,1,0x3000000+selection[a][1]] for r in rows),
@@ -420,7 +445,7 @@ def placements(src, duel=False):
                             row['frame_marker']<duration<=65535, 'Unresolved attachment clock')
                     detach = int(duration)
                 trigger = (actor, clip, row['frame_marker']) if standalone else (0, 0, 0)
-                if keyed:
+                if keyed and not standalone:
                     trigger = (actor,0,0)
                 values = (*off, *floats(scale[-3:]), *rot, detach-row['frame_marker'] if detach else 0, *trigger)
                 # Share the rendered body across different motion bindings.
@@ -440,6 +465,21 @@ def compile_casts(src, duel=False):
     selection = DUEL_CLIPS if duel else CLIPS
     materials = DUEL_MATERIALS if duel else MATERIALS
     lines = [f'RADIATA_CAST_EFFECTS_V1 {len(transforms)}']
+    if not duel:
+        from iso_scenes import ROAD_SLOTS
+        from iso_field_geometry import _flight
+        pools = {}
+        for source, action, child in sorted(VOLLEYS):
+            side=unpack_asset(member(src.component(source,3,1),2*action+1))
+            ages=[c['frame_marker'] for c in motion_combat_commands(side)['commands']
+                  if c['opcode']==0x20 and c['operands'][:2]==[child,19]]
+            fields=_flight(src,child,(0,0,0))
+            require(ages and fields[0]==1 and fields[12]==0 and fields[11]>0,'Unbounded volley')
+            lifetime=math.ceil(fields[14]/fields[11])+1
+            overlap=max(sum(t<=age<t+lifetime for t in ages) for age in ages)
+            pools[child]=pools.get(child,0)+ROAD_SLOTS[source]*overlap
+        lines.append(f'RADIATA_CAST_POOLS_V1 {len(pools)}')
+        lines.extend(f'{child} {slots}' for child,slots in pools.items())
     for actor, clips in sorted(selection.items()):
         model = unpack_asset(member(src.component(actor, 0, 1), 1))
         token = f'actor-{actor:05d}-model-01/member-0001/decoded-0000'
@@ -447,7 +487,7 @@ def compile_casts(src, duel=False):
         base['emitters'], gaps = bind_world_particles(
             model, base, token, combat_particles=True, mesh_births=True, allow_radial_sprites=True,
             volume_radial=True,cast_points=actor in CAST_PARTICLES,utility_particles=actor in UTILITY_SPRITES,
-            cast_births=True)
+            cast_births=True,allow_point_sway=actor==4077)
         # This separate spray has no emission in the bound motion.
         known_gaps = {(4084,0)}
         require(all((actor,g['source_offset']) in known_gaps for g in gaps), 'Unrecognized emitter')

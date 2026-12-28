@@ -12,6 +12,7 @@ from pathlib import Path
 import struct
 import subprocess
 import shutil
+import sys
 from PIL import Image, ImageDraw
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -44,6 +45,66 @@ def parse_toc(data, offset, logical_size):
     return entries
 
 
+def _slz_reader(path):
+    import ctypes as c
+    decode = c.CDLL(str(path)).radiata_slz_v1
+    decode.argtypes = [c.c_uint, c.c_char_p, c.c_size_t, c.c_void_p, c.c_size_t]
+    decode.restype = c.c_int
+
+    def read(mode, source, size):
+        out = c.create_string_buffer(size)
+        status = decode(mode, source, len(source), out, size)
+        if status == 1:
+            raise ValueError('Truncated SLZ token')
+        if status == 2:
+            raise ValueError('SLZ ended before declared output length')
+        if status:
+            raise ValueError('Invalid SLZ sizes/mode')
+        return out.raw
+    return read
+
+
+def _bundled_slz():
+    # Never load a DLL from PATH, the CHD directory, or the project tree.
+    if getattr(sys, 'frozen', False) and getattr(sys, '_MEIPASS', None):
+        path = Path(sys._MEIPASS) / 'radiata_slz.dll'
+        if path.is_absolute() and path.is_file():
+            try:
+                return _slz_reader(path)
+            except (AttributeError, OSError):
+                pass  # A source build or older standalone installer needs no DLL.
+    return None
+
+
+_native_slz = _bundled_slz()
+
+
+def _sle_payload(source):
+    # Both byte transforms repeat every 256 positions. Broadcast that
+    # small pattern over a writable copy; never alter the input archive.
+    if len(source) >= 256:
+        try:
+            import numpy as np
+        except ImportError:
+            pass  # The standalone inspection script only requires Pillow.
+        else:
+            payload = bytearray(source)
+            ramp = np.frombuffer(_SLE_RAMP, dtype=np.uint8)
+            mask = np.frombuffer(KEY * 16, dtype=np.uint8)
+            total = len(payload) & ~255
+            rows = np.frombuffer(payload, dtype=np.uint8, count=total).reshape(-1, 256)
+            rows -= ramp
+            rows ^= mask
+            tail = np.frombuffer(payload, dtype=np.uint8, offset=total)
+            tail -= ramp[:len(tail)]
+            tail ^= mask[:len(tail)]
+            return bytes(payload)
+    return bytes(((v - 3 * (i + 1)) & 255) ^ KEY[i & 15] for i, v in enumerate(source))
+
+
+_SLE_RAMP = bytes((3 * (i + 1)) & 255 for i in range(256))
+
+
 def decompress(data):
     if len(data) < 16 or data[:3] not in (b'SLZ', b'SLE'):
         raise ValueError('Invalid SLZ header')
@@ -53,11 +114,13 @@ def decompress(data):
         raise ValueError('Invalid SLZ sizes/mode')
     source = data[16:16 + packed]
     if data[:3] == b'SLE':
-        source = bytes(((v - 3 * (i + 1)) & 255) ^ KEY[i & 15] for i, v in enumerate(source))
+        source = _sle_payload(source)
     if mode == 0:
         if len(source) != size:
             raise ValueError('Invalid STORE length')
         return source, following
+    if _native_slz is not None and type(source) is bytes:
+        return _native_slz(mode, source, size), following
     out = bytearray()
     pos = 0
     unit = 2 if mode == 3 else 1

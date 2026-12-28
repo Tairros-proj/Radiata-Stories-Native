@@ -36,6 +36,18 @@ Environment::Environment(const Scene& scene,const std::filesystem::path& path):n
             b.curve.keys.push_back(key);}
         bindings_.push_back(std::move(b));}
     require(!(in>>magic),"Trailing environment catalog");
+    // The paired sky and stars use the same day sampler as their colours.
+    // Keep these visibility curves in the scene format but sample them on
+    // the world clock, not on elapsed time since arriving on this map.
+    for(const auto& channel:scene.channels){
+        if(channel.property!=Property::Visibility||channel.node<0||channel.dimensions!=1)continue;
+        const auto& node=scene.nodes.at(channel.node);
+        const auto leaf=std::string_view(node.name).substr(node.name.rfind('/')+1);
+        if(node.parent<0||!node.name.starts_with("Map/")||
+           !(leaf.starts_with("WLD_sky")||leaf.starts_with("WLD_star")))continue;
+        if(channel.keys.empty()||channel.keys.front().time!=0||channel.keys.back().time<119)continue;
+        bindings_.push_back({size_t(node.parent),channel.node,4,0,0,channel});
+    }
 }
 float Environment::phase(const std::array<int32_t,5>& clock){
     constexpr int32_t ranges[]={365,24,60,60,60};for(size_t i=0;i<5;++i)
@@ -51,7 +63,9 @@ void Environment::apply(Frame& frame,const std::array<int32_t,5>& clock)const{
         if(keys.size()>1)require(!(b.before==2&&time<keys.front().time)&&!(b.after==2&&time>keys.back().time),
             "World clock exceeds characterized environment curve range");
         const auto value=sample(b.curve,time);
-        if(b.property==3){
+        if(b.property==4){
+            frame.nodes[b.node].visible=value[0]>=.5f;
+        }else if(b.property==3){
             // The shared event camera outlives individual map roots. Apply the
             // active map's gate to the evaluated focal length, retaining zoom,
             // aspect selection and animation without changing the script.

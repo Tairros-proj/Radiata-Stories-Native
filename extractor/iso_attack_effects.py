@@ -138,6 +138,7 @@ def _equipped_layers(src,bindings,out,add):
 
 def _duel_slashes(src):
     import struct
+    from iso_road_fighters import extra_strikes
     from iso_mission_visual import DUEL, road_fighters
     from iso_scenes import actor_name
     # Verify the source part and its clock, rather than inferring style
@@ -147,11 +148,14 @@ def _duel_slashes(src):
     base=src.extract_scene(model,'swing')
     clips=event_bank(source,src.index,4002,0x1401)
     parts={}
+    extra={}
+    for actor,clip in extra_strikes(src):
+        extra.setdefault(actor,[]).append(clip)
     for key, _, slot in road_fighters(src,DUEL):
         if not key >> 16:
             continue
         bank=src.component(key&65535,3,slot)
-        for n in (25,26):
+        for n in (25,26,*extra.get(key&65535,())):
             if 2*n+1 not in members(bank):
                 continue
             fas=unpack_asset(member(bank,2*n))
@@ -221,6 +225,18 @@ def compile_attack(src,duel=False):
         add(row,path,duration,billboard)
         bindings[actor,clip]=(path,duration,billboard)
     _equipped_layers(src,bindings,out,add)
+    if not duel:
+        from iso_mission_visual import ROAD_BATTLE,road_fighters
+        from iso_scenes import actor_name
+        # Hostile attack banks can attach the same burst with a different
+        # offset, scale and stop time. Bind every packed instance separately.
+        for key,_,slot in road_fighters(src,ROAD_BATTLE):
+            if key&65535!=1015:continue
+            bank=src.component(key&65535,3,slot)
+            (effect,cue),=layers(unpack_asset(member(bank,51)),only=4065)
+            require(effect==(4065,1) and cue['stop'],'Unexpected enemy burst')
+            cue.update(motion=f'combat/{key}/3/{slot}/25',mount=actor_name(key))
+            add(cue,scene_name(LAYERS[effect]),cue['detach']-cue['start'])
     if duel:
         out.clear()
         for row,path,duration in _duel_slashes(src):

@@ -142,7 +142,7 @@ def duel_projection(disc):
 def battle_links(src, group=ROAD_BATTLE):
     """Compile battle equipment, instanced motion bindings and actual RLF points."""
     from native_combat_placement import spawn_point
-    from native_scene_assets import animation
+    from native_scene_assets import has_root_motion
     models = dict(iso_scenes.GROUPS[group][1])
     gear = {k:[v] for k,v in road_weapons(src).items()}
     if group == DUEL:
@@ -159,9 +159,7 @@ def battle_links(src, group=ROAD_BATTLE):
         key = actor, group, slot, clip
         if key not in roots:
             data = unpack_asset(member(src.component(actor,group,slot),clip*2))
-            tracks = animation(data,retain_unsupported=True)
-            bound = any(c['property'] in ('position','rotation','quaternion') for t in tracks
-                        if t['node']=='MoveBox' for c in t['channels'])
+            bound = has_root_motion(data)
             roots[key] = root if bound else ''
         return roots[key]
     for identity, model, slot in road_fighters(src,group):
@@ -219,7 +217,8 @@ def battle_links(src, group=ROAD_BATTLE):
         return local, links
     selected = set()
     from iso_road_encounters import spawns as field_spawns
-    for area in sorted({row[0] for row in field_spawns(src.disc)}):
+    # Scenery-only maps may name a battle stage but never launch a fight.
+    for area in sorted({row[0] for row in field_spawns(src.disc) if row[5].get(1001)}):
         startup = member(unpack_asset(member(src.read(area+206),2)),0)
         arena, = (w[1] for _, op, f, _, w in commands(startup) if (op,f,w[0] if w else None)==(0x4c,0,8))
         selected.add(arena)
@@ -303,6 +302,29 @@ def collision_overlay(floor, identity, policies):
     return faces
 
 
+def banner_hides(startup):
+    """Separate the paired banner swap from collision-bearing obstacles.
+
+    In map 60, either later story flag branches to the other banner.
+    Current 502/2–4 field traversal has neither flag and is not in combat.
+    Return both instructions for classification, but only the active hide
+    is applied by field_rows. Do not consume an unrecognized conditional.
+    """
+    for i, (_,op,flags,_,w) in enumerate(startup):
+        if (op,flags)!=(0x47,0x43) or i<3 or i+3>=len(startup):
+            continue
+        if [row[4] for row in startup[i-3:i]]!=[
+                [0x1000014,8001,1],[0x100000b,1044,1],[0x1000007,1053,1]]:
+            continue
+        block=startup[i-3:i+4]
+        require([r[1:3] for r in block]==[(2,0)]*3+[(0x47,0x43),(2,0),(0x47,0x43),(15,0)]
+                and block[4][4]==[5] and
+                [struct.pack('<4I',*r[4]).split(b'\0')[0] for r in (block[3],block[5])]
+                ==[b'EVA_flag02',b'EVA_flag01'],'Unknown banner swap')
+        return {block[3][0]:True,block[5][0]:False}
+    return {}
+
+
 def field_obstacles(raw, labels):
     """Match EVD's conditional mesh hide and RLF group disable by identity.
 
@@ -311,8 +333,9 @@ def field_obstacles(raw, labels):
     planks on the surface and the breakable walls inside the tunnels.
     """
     startup = list(commands(member(unpack_asset(member(raw, 2)), 0)))
+    banners = banner_hides(startup)
     for i, (pc, op, flags, _, w) in enumerate(startup):
-        if (op, flags) != (0x47, 0x43) or not i or startup[i-1][1] != 2:
+        if (op, flags) != (0x47, 0x43) or pc in banners or not i or startup[i-1][1] != 2:
             continue
         test, disable = startup[i-1][4], startup[i+1]
         require(test[0] == 0x1000007 and 0 < test[1] < 8192 and test[2] == 0 and
@@ -342,15 +365,21 @@ def field_rows(disc, nodes, obstacles):
     letters = alphabet(disc.resource(26))
     for area in maps:
         raw = disc.resource(area + 206)
-        labels = nodes[str(area)]
+        # A save-menu-only request does not need the actor or event banks.
+        # Match cast_bindings' map namespace and FSS layout exactly, while
+        # sharing the same raw map read with its labels and startup rules.
+        labels = (iso_scripts.node_bindings(unpack_asset(member(raw, 3)), f'Map/{area}')
+                  if nodes is None else nodes[str(area)])
         camera = labels[min(k for k in labels if k.startswith('RailCam') and k[7:].isdigit())]
         hidden = []
         conditional = list(field_obstacles(raw, labels))
         obstacles.extend((area, *entry) for entry in conditional)
         guarded = {entry[0] for entry in conditional}
         startup = member(unpack_asset(member(raw, 2)), 0)
-        for _, op, flags, _, w in commands(startup):
-            if (op, flags) == (0x47, 0x43):
+        program=list(commands(startup))
+        banners=banner_hides(program)
+        for pc, op, flags, _, w in program:
+            if (op, flags) == (0x47, 0x43) and banners.get(pc,True):
                 prefix = struct.pack('<4I', *w).split(b'\0')[0].decode('ascii')
                 hidden.extend(value for key, value in labels.items()
                               if key.startswith(prefix) and value not in guarded)
@@ -378,21 +407,27 @@ def _links(disc, index, group):
     from functools import lru_cache
     from extract_radiata_resources import character_resource_id
     from native_actor_assets import event_bank
-    from native_scene_assets import animation
+    from native_scene_assets import has_root_motion
     if group in iso_scenes.BATTLE_GROUPS:
         from iso_battle import Battle
         return battle_links(Battle(disc.path,None),group)
     file, events = EVENTS[group]
-    bank = unpack_asset(member(disc.resource(186), file, member(index, 0)))
+    from iso_dialogue import events as event_group
+    bank = event_group(disc,index,file)
     sources = {e: mission_commands(member(unpack_asset(member(bank, e)), 0), e, file)
                for e in events}
     extra = {'field': [flag_load(disc)]} if group == 'Escort' else {}
     direct = set()
     if group == 'Escort':
         from iso_road_encounters import residents, activity_leads, activity_cycles, activity_bridges
-        from iso_field_shots import links, meeting_routes
+        from iso_field_shots import links, meeting_links
         field_clips, field_routes = links(disc)
-        field_routes.extend(meeting_routes(disc))
+        pickup, meeting_paths = meeting_links(disc)
+        import iso_caravan
+        gestures,paths=iso_caravan.links(disc)
+        field_clips.update(gestures,pickup)
+        field_routes.extend(paths)
+        field_routes.extend(meeting_paths)
         direct.update(field_clips)
         from iso_field_ladders import motion_keys
         from iso_mine_events import cast_motions
@@ -460,9 +495,7 @@ def _links(disc, index, group):
         at, = struct.unpack_from('<I', data, 12)
         require(data[at:at+4] == b'HFAS', 'Missing resident animation controller')
         end = at+16+struct.unpack_from('<I', data, at+4)[0]
-        tracks = animation(data[:end], retain_unsupported=True)
-        return any(c['property'] in ('position','rotation','quaternion') for t in tracks
-                   if t['node']=='MoveBox' for c in t['channels'])
+        return has_root_motion(data[:end])
 
     scheduled = set(iso_scenes.ROAD_RESIDENTS + iso_scenes.EARTH_CAST)
     for record in models:
@@ -485,7 +518,7 @@ def _links(disc, index, group):
             if code is None and (actor & 65535, model) in SHARED:
                 owner = actor & 65535
                 scene = SHARED[owner, model]
-            elif group == 'Escort' and (actor,model) in iso_scenes.EARTH_PROPS:
+            elif group == 'Escort' and (actor,model) in iso_scenes.EARTH_PROPS+iso_scenes.AMBUSH_PROPS:
                 # Both Rockdiggers share the bank, not the playback clock.
                 owner = actor & 65535
             elif code is None and (actor, model) in road_cast:
@@ -522,6 +555,12 @@ def _links(disc, index, group):
 def _surfaces(disc, index, group, scratch):
     scratch.mkdir(exist_ok=True, parents=True)
     scene, _ = iso_scenes.story(disc, index, scratch / 'mission.rmac', group)
+    return scene_surfaces(scene, group)
+
+
+def scene_surfaces(scene, group):
+    """Resolve textures from the same imported scene used to compile the geometry."""
+    require(group in GROUPS, 'Unknown mission texture group')
     ids = {g['texture'] for m in scene['meshes'] for g in (m, *m.get('submeshes', [])) if g['texture']}
     ids.update(e['texture'] for e in scene['emitters'] if e['texture'])
     catalog = json.loads(iso_textures.CATALOG.read_text(encoding='utf8'))
@@ -607,7 +646,8 @@ def generate(iso, output, scratch, wanted):
     if not wanted:
         return
     disc = Disc(iso)
-    index = disc.resource(5)
+    fields_only = wanted == {config('Escort', 'fields')}
+    index = None if fields_only else disc.resource(5)
     for area in battle_boundaries()+[388]:
         name=f'Combat/Maps/map-{area:04d}.rvisibility'
         if name in wanted:
@@ -628,7 +668,9 @@ def generate(iso, output, scratch, wanted):
         request = {key for key in wanted if key.startswith('Config/'+group.lower()+'-')}
         surfaces = config(group, 'scene-textures')
         tables = {}
-        if request - {surfaces}:
+        if fields_only and request:
+            tables['fields'] = ('rules', field_rows(disc, None, []))
+        elif request - {surfaces}:
             _, tables = _links(disc, index, group)
         if surfaces in request:
             _, tables['scene-textures'] = _surfaces(disc, index, group, scratch)
@@ -639,3 +681,4 @@ def generate(iso, output, scratch, wanted):
                 path.parent.mkdir(exist_ok=True, parents=True)
                 with path.open('xb') as out:
                     out.write(iso_bindings.payload(dict(type=kind, refs=rows, crlf=False), {}))
+

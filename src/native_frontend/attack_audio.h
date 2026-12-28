@@ -1,6 +1,8 @@
 #pragma once
 #include "scene_audio.h"
 #include "combat_hit.h"
+#include <bit>
+#include <cmath>
 #include <fstream>
 
 namespace radiata::frontend {
@@ -16,7 +18,9 @@ public:
         std::ifstream in(assets.resolve("Config/attack-audio.txt").path);
         auto require=[](bool ok){if(!ok)throw std::runtime_error("Invalid attack audio table");};
         unsigned n;std::string magic;
-        require(bool(in>>magic>>n)&&magic=="RADIATA_ATTACK_AUDIO_V3"&&n&&n<=4096);
+        require(bool(in>>magic>>n)&&n&&n<=4096);
+        const bool effects=magic=="RADIATA_ATTACK_AUDIO_V4";
+        require(effects||magic=="RADIATA_ATTACK_AUDIO_V3");
         while(n--){
             Action a{};unsigned actor,clip,k;
             require(bool(in>>actor>>clip>>a.hit>>k)&&a.hit<=65535&&k<64);
@@ -30,6 +34,16 @@ public:
                     &&p.power14>=0&&p.power14<=100&&p.flags02<=255&&p.property1a<=65535
                     &&p.angle06<=65535&&p.extent10>=0&&p.extent10<=1e6f
                     &&a.technique.metadata[2]<=255&&a.technique.metadata[4]<=255);
+            if(effects){
+                for(auto& word:p.effects)require(bool(in>>word));
+                for(size_t i=0;i<p.effects.size();i+=2){
+                    const auto id=p.effects[i]&4095u;
+                    if(id>=1&&id<=9){
+                        const auto power=std::bit_cast<float>(p.effects[i+1]);
+                        require(std::isfinite(power)&&std::abs(power)<=1000.f);
+                    }
+                }
+            }
             a.cues.resize(k);
             for(auto& c:a.cues)
                 require(bool(in>>c.frame>>c.id>>c.gain>>c.stop)&&c.gain<=255&&(!c.stop||c.stop>c.frame));

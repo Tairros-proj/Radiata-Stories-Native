@@ -91,12 +91,12 @@ std::map<unsigned,unsigned> visibleStock(const FieldSave& state,const auto& data
         // from a purchase or grant. Consumables still use signed deltas.
         if(cat>=1&&cat<=3&&delta<0)continue;
         auto& amount=bag[id];
-        amount=unsigned(std::clamp<int64_t>(int64_t(amount)+delta,0,99));
+        amount=unsigned(std::clamp<int64_t>(int64_t(amount)+delta,0,BagRule{database.at(id).flags}.maxCopies()));
     }
     for(auto id:worn){
         const auto grant=state.itemChanges.find({1,id});
         if(grant==state.itemChanges.end()||grant->second<=0)
-            bag[id]=std::min(98u,bag[id])+1;
+            bag[id]=std::min(99u,bag[id])+1;
     }
     return bag;
 }
@@ -311,7 +311,10 @@ void FieldMenu::open(FieldSave state,bool battle){
             r.maxHp=std::min(9999u,r.maxHp+state.hp);
             for(unsigned i=0;i<r.stats.size();++i)r.stats[i]=std::min(999u,r.stats[i]+state.stats[i]);
         }
-        const auto conditional=conditions_.at(r.actor).attributeBonus(save_.progress.clock[1]);
+        const auto personal=conditions_.at(r.actor).trained(save_.progress.counters,r.actor);
+        r.rank=personal.tier;
+        r.maxHp=std::min(9999u,r.maxHp+personal.delta(0x6c));
+        const auto conditional=personal.statChange(save_.progress.clock[1]);
         for(unsigned i=0;i<r.stats.size();++i)
             r.stats[i]=std::min(999u,r.stats[i]+save_.progress.boost(r.actor,i)+unsigned(conditional[i]));
         r.maxHp=std::min(9999u,r.maxHp+save_.progress.boost(r.actor,4));
@@ -371,7 +374,7 @@ void FieldMenu::enter(Page next){
     if(next==Friends)sortContacts();
     if(next==Items){
         important_=!inBattle_&&highlight_&&database_.contains(highlight_)&&
-                   database_.at(highlight_).category==9&&bag_.contains(highlight_)&&bag_.at(highlight_);
+                   BagRule{database_.at(highlight_).flags}.special()&&bag_.contains(highlight_)&&bag_.at(highlight_);
         tab_=0;filter();
         if(!inBattle_&&highlight_){
             auto row=std::find(rows_.begin(),rows_.end(),highlight_);
@@ -432,12 +435,12 @@ void FieldMenu::layout(MenuPointer& pointer)const{
             items.push_back({i,{paper.x-15,y*yScale,640,(y+paper.height())*yScale},true});
         }
     }
-    if(page_==ItemAction||page_==ItemConfirm){
+    if(page_==ItemAction||page_==ItemConfirm||page_==DiscardConfirm||page_==DiscardCount){
         const bool action=page_==ItemAction;
         const auto& sheet=panels_.at(action?86:136).slots;
         for(unsigned i=0;i<2;++i){
             const auto& text=sheet[(action?2:4)+2*i];
-            items.push_back({i,{text.x-36,(text.y-6)*yScale,text.x+92,(text.y+26)*yScale},!action||!i});
+            items.push_back({i,{text.x-36,(text.y-6)*yScale,text.x+92,(text.y+26)*yScale},!action||(i?discardLimit_!=0:canUse_)});
         }
     }
     if(page_==ItemRecovery)items.push_back({0,{0,0,640,448},true});
@@ -836,6 +839,17 @@ void FieldMenu::friends(Canvas& out,float age)const{
     }
 }
 
+bool FieldMenu::equippedRow(unsigned row)const{
+    return page_!=GearList&&row<rows_.size()&&worn_.contains(rows_[row])&&(!row||rows_[row-1]!=rows_[row]);
+}
+BagRemoval FieldMenu::removal()const{
+    const auto& bag=save_.progress.inventory;
+    auto it=save_.itemChanges.find({1,heldItem_});
+    const auto delta=it==save_.itemChanges.end()?0:it->second;
+    return {heldItem_,discardCount_,database_.at(heldItem_).flags,
+            bag.contains(heldItem_)?bag.at(heldItem_):0u,
+            unsigned(delta>0&&worn_.contains(heldItem_)),delta};
+}
 void FieldMenu::filter(){
     rows_.clear();index_=first_=0;
     // The lookup map's numeric order is not the order of the original
@@ -844,9 +858,11 @@ void FieldMenu::filter(){
     auto append=[&](unsigned id,unsigned amount){
         if(!amount||!database_.contains(id))return;
         const auto cat=database_.at(id).category;
-        if((cat==9)!=important_)return;
+        const BagRule rule{database_.at(id).flags};
+        if(rule.special()!=important_)return;
         const unsigned group=cat>=1&&cat<=3?2:cat==7?1:3;
-        if(important_||!tab_||tab_==group)rows_.push_back(id);
+        if(important_||!tab_||tab_==group)
+            rows_.insert(rows_.end(),rule.slots(std::min(amount,rule.maxCopies())),id);
     };
     for(auto& item:starterItems_){
         if(auto it=remaining.find(item.first);it!=remaining.end()){
@@ -1010,16 +1026,18 @@ FieldMenu::Result FieldMenu::browse(uint32_t pressed,const MenuActions& mouse){
     if(index_<first_)first_=index_;else if(index_>=first_+8)first_=index_-7;
     if((pressed&Cross)||mouse.activate){
         const auto id=rows_[index_];
-        if(!inBattle_&&database_.at(id).category<=3&&database_.at(id).category){
-            const auto slot=database_.at(id).category-1;
-            if(!gear_.selectable(save_,id,slot)||worn_.contains(id))return {2};
-            if(slot<2)return changeGear(slot,id);
-            gearSlot_=2;member_=0;heldItem_=id;enter(GearSlot);return {1};
-        }
-        if(important_||worn_.contains(id)||!medicine_.quantity(save_,id,inBattle_))return {2};
-        if(medicine_.remedy(id)&&std::none_of(roster_.begin(),roster_.end(),[&](const auto& p){
+        if(equippedRow(index_))return {2};
+        const auto cat=database_.at(id).category;
+        const BagRule rule{database_.at(id).flags};
+        discardLimit_=rule.discardable()?(rule.individual()?1u:bag_.at(id)):0;
+        canUse_=cat>=1&&cat<=3
+            ?!inBattle_&&!worn_.contains(id)&&gear_.selectable(save_,id,cat-1)
+            :rule.usable(inBattle_)&&medicine_.quantity(save_,id,inBattle_);
+        if(canUse_&&medicine_.remedy(id)&&std::none_of(roster_.begin(),roster_.end(),[&](const auto& p){
             return medicine_.eligible(save_,id,p.actor,inBattle_);
-        }))return {2};
+        }))canUse_=false;
+        if(!canUse_&&!discardLimit_)return {2};
+        action_=canUse_?0:1;
         heldItem_=id;
         enter(ItemAction);
         return {1};
@@ -1031,6 +1049,9 @@ void FieldMenu::refreshHealing(){
     // view. Rebuild only its current filter, without losing the category or
     // scrolling to the first row after the final copy disappears.
     bag_[heldItem_]=medicine_.quantity(save_,heldItem_,inBattle_);
+    refreshRows();
+}
+void FieldMenu::refreshRows(){
     const auto index=index_,first=first_;
     filter();
     if(!rows_.empty()){
@@ -1059,14 +1080,39 @@ FieldMenu::Result FieldMenu::useItem(uint32_t pressed,const MenuActions& mouse){
         return {};
     }
     if(back){
-        if(page_==ItemConfirm)page_=medicine_.book(heldItem_)||medicine_.escape(heldItem_)?ItemAction:ItemTarget;
+        if(page_==DiscardConfirm)page_=discardLimit_>1?DiscardCount:ItemAction;
+        else if(page_==DiscardCount)page_=ItemAction;
+        else if(page_==ItemConfirm)page_=medicine_.book(heldItem_)||medicine_.escape(heldItem_)?ItemAction:ItemTarget;
         else if(page_==ItemTarget)page_=ItemAction;
         else page_=Items;
         return {1};
     }
+    if(page_==DiscardCount){
+        const auto old=discardCount_;
+        const int delta=pressed&Up?1:pressed&Down?-1:pressed&Right?10:pressed&Left?-10:-mouse.steps;
+        discardCount_=unsigned(std::clamp(int(discardCount_)+delta,1,int(discardLimit_)));
+        if(!confirm)return {old==discardCount_?-1:0};
+        if(mouse.activate&&*mouse.activate){page_=ItemAction;return {1};}
+        answer_=0;enter(DiscardConfirm);return {1};
+    }
     if(page_==ItemAction){
-        if(!confirm)return {};
-        if(mouse.activate&&*mouse.activate!=0)return {2};
+        const auto old=action_;
+        auto hover=mouse.activate?mouse.activate:mouse.focus;
+        if(hover&&*hover<2&&(*hover?discardLimit_!=0:canUse_))action_=*hover;
+        if(((pressed&(Up|Down))||mouse.steps)&&canUse_&&discardLimit_)action_^=1;
+        if(!confirm)return {old==action_?-1:0};
+        if(mouse.activate&&*mouse.activate!=action_)return {2};
+        if(action_){
+            if(!discardLimit_)return {2};
+            discardCount_=1;answer_=0;
+            enter(discardLimit_>1?DiscardCount:DiscardConfirm);return {1};
+        }
+        if(!canUse_)return {2};
+        const auto cat=database_.at(heldItem_).category;
+        if(cat>=1&&cat<=3){
+            if(cat<3)return changeGear(cat-1,heldItem_);
+            gearSlot_=2;member_=0;enter(GearSlot);return {1};
+        }
         member_=0;
         // 30:40b4f0 -> 40bb60: command books are read once by the leader,
         // with confirmation instead of a recipient list.
@@ -1102,6 +1148,14 @@ FieldMenu::Result FieldMenu::useItem(uint32_t pressed,const MenuActions& mouse){
     const int cue=move(answer_,2);
     if(!confirm)return {cue};
     if(mouse.activate&&*mouse.activate>=2)return {2};
+    if(page_==DiscardConfirm){
+        if(answer_){page_=discardLimit_>1?DiscardCount:ItemAction;return {1};}
+        auto request=removal();
+        if(!request.apply(save_)){page_=Items;return {2};}
+        bag_=visibleStock(save_,database_,starterItems_,worn_);
+        refreshRows();page_=Items;
+        Result result{1};result.discard=request;return result;
+    }
     if(answer_){page_=medicine_.book(heldItem_)||medicine_.escape(heldItem_)?ItemAction:ItemTarget;return {1};}
     if(inBattle_&&medicine_.escape(heldItem_)){enter(Closed);return {1,false,false,0,heldItem_,1};}
     auto& member=roster_[member_];
@@ -1125,18 +1179,20 @@ void FieldMenu::itemPrompt(Canvas& out,float age)const{
     draw(out,panel.at(0,age));draw(out,panel.at(1,age));
     if(!action){
         draw(out,panel.at(2,age));
-        label(out,panel.at(3,age),labels_.at(24),160);
+        if(page_==DiscardCount||page_==DiscardConfirm){
+            const auto message=labels_.at(page_==DiscardCount?22:24)+" x"+std::to_string(discardCount_);
+            label(out,panel.at(3,age),message,160);
+        }else label(out,panel.at(3,age),labels_.at(24),160);
     }
     for(unsigned i=0;i<2;++i){
         const auto slot=(action?2:4)+i*2;
         auto text=panel.at(slot,age);
-        // Discard has its own quantity and confirmation script. It is not
-        // another way to activate a consumable.
-        if(action&&i)text.tint={40/128.f,40/128.f,40/128.f,1};
+        if(action&&(i?!discardLimit_:!canUse_))text.tint={40/128.f,40/128.f,40/128.f,1};
         draw(out,panel.at(slot+1,age));
-        const auto heading=action&&!i&&medicine_.book(heldItem_)?23u:(action?21:25)+i;
+        const auto heading=action&&!i&&database_.at(heldItem_).category>=1&&database_.at(heldItem_).category<=3?15u:
+            action&&!i&&medicine_.book(heldItem_)?23u:(action?21:25)+i;
         label(out,text,labels_.at(heading),86);
-        if(i==(action?0:answer_)){
+        if(i==(action?action_:page_==DiscardCount?0:answer_)){
             auto cursor=panels_.at(2).slots.at(0);
             cursor.x+=text.x-320;cursor.y+=text.y+22-240;
             draw(out,cursor);
@@ -1161,9 +1217,7 @@ void FieldMenu::items(Canvas& out,float age)const{
         auto caption=count(0),quantity=count(1);
         caption.tint[3]=quantity.tint[3]=1;
         draw(out,count(2));label(out,caption,labels_.at(20),100);
-        auto total=std::count_if(bag_.begin(),bag_.end(),[&](auto row){
-            return row.second&&database_.contains(row.first)&&database_.at(row.first).category!=9;
-        });
+        const auto total=BagRule::used(database_,bag_,false);
         number(out,quantity,std::to_string(total)+"/100");
         for(unsigned i=0;i<4;++i)for(int j=0;j<2;++j){
             auto t=panels_.at(104+2*i).at(j,age);
@@ -1197,10 +1251,10 @@ void FieldMenu::items(Canvas& out,float age)const{
         if(id){
         auto& d=database_.at(id);
         icon(out,tile,d);
-        if(worn_.contains(id))draw(out,part(38+i));
-        if(important_||worn_.contains(id))
+        if(equippedRow(row))draw(out,part(38+i));
+        if(important_||equippedRow(row))
             name.tint=amount.tint=scene::Vec4{40/128.f,40/128.f,40/128.f,1};
-        label(out,name,d.name,245);number(out,amount,std::to_string(bag_.at(id)));
+        label(out,name,d.name,245);number(out,amount,std::to_string(BagRule{d.flags}.individual()?1:bag_.at(id)));
         }else label(out,name,labels_.at(38),245);
 
         if(row==index_){
@@ -1223,7 +1277,7 @@ FieldMenu::Canvas FieldMenu::sprites()const{
     if(!active())return out;
     float age=60*std::chrono::duration<float>(Clock::now()-opened_).count();
     if(page_==Settings){
-        out=artwork_.sprites(settings_);
+        out=artwork_.sprites(settings_,true);
         for(auto& s:out)for(auto& v:s.tint)v=std::clamp(v,0.f,1.f);
     }else{
         root(out,age);
@@ -1232,8 +1286,9 @@ FieldMenu::Canvas FieldMenu::sprites()const{
         if(page_==Status||page_==GearSlot||page_==ComboList)status(out,age);
         if(page_==ComboList)comboList(out,age);
         if(page_==GearList)items(out,age);
-        if(page_==Items||page_==Detail||page_==ItemAction)items(out,page_==Items?age:9);
-        if(page_==ItemAction||page_==ItemConfirm)itemPrompt(out,age);
+        const bool dropping=page_==DiscardCount||page_==DiscardConfirm;
+        if(page_==Items||page_==Detail||page_==ItemAction||dropping)items(out,page_==Items?age:9);
+        if(page_==ItemAction||page_==ItemConfirm||dropping)itemPrompt(out,age);
         if(page_==Detail){
             const auto& item=database_.at(rows_.at(index_));
             paf::itemDetail(detail_,age,item.name,item.description,picture_,

@@ -26,6 +26,7 @@ public:
     }
     const FieldSave& saved()const{return slots_.at(slot_).data;}
     const std::string& savedComponent()const{return locations_.component(saved().map);}
+    const std::string& fieldComponent(uint32_t map)const{return locations_.component(map);}
     std::string highlightedComponent()const{
         if(page_!=Load||size_t(cursor_)>=slots_.size()||slots_[cursor_].status!=SaveSlot::Valid)return {};
         const auto it=locations_.components.find(slots_[cursor_].data.map);

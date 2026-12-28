@@ -34,7 +34,7 @@ class FieldStore {
 public:
     FieldStore(const AssetProfiles&,const gpu::TextureAssets&);
     static void initialize(const AssetProfiles&,FieldProgress&);
-    void open(FieldProgress&,uint32_t cue=29902);
+    void open(FieldProgress&,uint32_t cue=29902,const FieldSave* snapshot=nullptr);
     bool active()const{return progress_!=nullptr;}
     bool showPortrait()const{return active()&&page_==Choice;}
     MenuScroll::Lane scrolling(uint32_t held)const{
@@ -72,6 +72,10 @@ private:
     enum Page {Choice,List,Quantity,Verify,Message,Inspect};
     static Catalog load(const AssetProfiles&);
     Catalog catalog_;
+    const AssetProfiles& assets_;
+    struct Rule {unsigned flags;};
+    std::map<unsigned,Rule> rules_;
+    std::map<unsigned,unsigned> stock_;
     std::unique_ptr<gpu::TextureAssets> detailArt_;
     gpu::TextureHandle inspected_;
     FieldGear gear_;

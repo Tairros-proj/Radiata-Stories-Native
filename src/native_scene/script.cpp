@@ -1,5 +1,6 @@
 #include "script.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -32,7 +33,7 @@ void ScriptProgram::validate()const{
         case ScriptOp::Stop:case ScriptOp::Yield:case ScriptOp::Jump:case ScriptOp::ResetTimer:case ScriptOp::ClearClipWaits:case ScriptOp::NoOp:break;
         case ScriptOp::HostQuery:ni=2;name=true;break;
         case ScriptOp::StopMotion:name=true;break;
-        case ScriptOp::Tint:nf=4;name=true;break;
+        case ScriptOp::Tint:ni=!c.integers.empty();nf=4;name=true;break;
         case ScriptOp::BranchFlags:ni=4;break;
         case ScriptOp::BranchVariable:case ScriptOp::BranchButtons:ni=3;break;
         case ScriptOp::SetFlags:ni=3;break;
@@ -69,7 +70,19 @@ void ScriptProgram::validate()const{
         case ScriptOp::WaitClip:case ScriptOp::WaitPosition:case ScriptOp::WaitMotion:case ScriptOp::WaitTurn:name=true;break;
         case ScriptOp::WaitTicks:case ScriptOp::StartTimer:nf=1;break;
         case ScriptOp::WaitService:ni=1;name=true;break;
-        case ScriptOp::Service:ni=c.integers.size();name=true;break;
+        case ScriptOp::Service:
+            ni=c.integers.size();name=true;
+            if(c.name=="clock_capture"||c.name=="clock_commit_schedules"||c.name=="local_add")
+                require(ni==(c.name=="local_add"?2u:1u)&&c.integers[0]>=0&&c.integers[0]<4096,"Invalid script clock local");
+            if(c.name=="suspend_waypoints"||c.name=="actor_play_speed"){
+                require(ni==2&&c.integers[0]>0&&c.integers[0]<0x1000000&&(c.integers[0]&65535)!=0,"Invalid motion owner");
+                if(c.name=="suspend_waypoints")require(c.integers[1]==0||c.integers[1]==1,"Invalid route suspension");
+                else{
+                    const auto speed=std::bit_cast<float>(c.integers[1]);
+                    require(std::isfinite(speed)&&speed>=0&&speed<=1000,"Invalid actor playback speed");
+                }
+            }
+            break;
         default:throw std::runtime_error("Unknown native script operation");}
         require(ni<=16&&c.integers.size()==ni&&c.numbers.size()==nf&&c.name.size()<=256&&c.name.find('\0')==c.name.npos&&(!name||!c.name.empty()),"Invalid native instruction operands");
         for(float f:c.numbers)require(std::isfinite(f),"Nonfinite native script operand");
@@ -83,7 +96,10 @@ void ScriptProgram::validate()const{
         if(c.op==ScriptOp::Play){for(auto x:c.integers)require(x>=0&&x<=1,"Invalid clip policy");require(c.numbers[2]>=0,"Negative clip speed");}
         if(c.op==ScriptOp::Enable||c.op==ScriptOp::EnableDraws||c.op==ScriptOp::ReleaseClip)for(auto x:c.integers)require(x==0||x==1,"Invalid visibility/clip policy");
         if(c.op==ScriptOp::Opacity)require(c.numbers[0]>=0&&c.numbers[0]<=1,"Invalid opacity");
-        if(c.op==ScriptOp::Tint)for(float f:c.numbers)require(f>=0&&f<=16,"Invalid material multiplier");
+        if(c.op==ScriptOp::Tint){
+            for(float f:c.numbers)require(f>=0&&f<=16,"Invalid material multiplier");
+            if(!c.integers.empty())require(c.integers[0]>=0&&c.integers[0]<=65535,"Invalid tint ramp");
+        }
         if(c.op==ScriptOp::CameraFov)require(c.numbers[0]>0&&c.numbers[0]<3.14159265f,"Invalid camera lens");
         if(c.op==ScriptOp::CameraParameter)require(c.integers[0]>=0&&c.integers[0]<=5&&c.integers[1]>=0&&c.integers[1]<=1&&std::abs(c.numbers[1])<=65535,"Invalid camera property");
         if(c.op==ScriptOp::WaitTicks||c.op==ScriptOp::StartTimer)require(c.numbers[0]>=0,"Negative wait duration");
@@ -157,7 +173,7 @@ void SceneScript::update(uint64_t tick,ScriptInput input){
         case ScriptOp::NoOp:break;
         case ScriptOp::HostQuery:setVariable(i[0],host_.query(c.name,uint32_t(i[1]),at));break;
         case ScriptOp::StopMotion:animation_.stopMotion(at,node(c.name));break;
-        case ScriptOp::Tint:animation_.tint(at,node(c.name),{f[0],f[1],f[2],f[3]});break;
+        case ScriptOp::Tint:animation_.tint(at,node(c.name),{f[0],f[1],f[2],f[3]},i.empty()?0:i[0]);break;
         case ScriptOp::Jump:cursor_=c.target;again=true;break;
         case ScriptOp::BranchFlags:if(compare(int32_t(flags(i[0],i[1])),i[2],i[3])){cursor_=c.target;again=true;}break;
         case ScriptOp::BranchVariable:if(compare(variable(i[0]),i[1],i[2])){cursor_=c.target;again=true;}break;
@@ -218,7 +234,21 @@ void SceneScript::update(uint64_t tick,ScriptInput input){
         case ScriptOp::StartTimer:waits_.push_back({{},0,at+f[0],0,c.op,true});break;
         case ScriptOp::ResetTimer:std::erase_if(waits_,[](const Wait &w){return w.op==ScriptOp::StartTimer;});break;
         case ScriptOp::WaitService:waits_.push_back({c.name,uint32_t(i[0]),0,0,c.op,false});break;
-        case ScriptOp::Service:host_.request(c.name,i,at);break;
+        case ScriptOp::Service:
+            // Script locals and animation ownership belong to this exact
+            // interpreter, not to a shared audio or dialogue service.
+            if(c.name=="suspend_waypoints"||c.name=="actor_play_speed"){
+                const auto id=uint32_t(i[0]);
+                const auto actor=node("Actor/"+std::to_string(id&65535)+":"+std::to_string(id>>16));
+                if(c.name=="suspend_waypoints")animation_.suspendWaypoints(at,actor,i[1]!=0);
+                else animation_.setMotionSpeed(at,actor,std::bit_cast<float>(i[1]));
+            }else if(c.name=="clock_capture")setVariable(i[0],host_.query("clock_ticks",0,at));
+            else if(c.name=="local_add")setVariable(i[0],int32_t(uint32_t(variable(i[0]))+uint32_t(i[1])));
+            else if(c.name=="clock_commit_schedules"){
+                const int32_t ticks[]{variable(i[0])};
+                host_.request("clock_commit_ticks",ticks,at);
+            }else host_.request(c.name,i,at);
+            break;
         }
         require(waits_.size()<=8,"Native script wait budget exceeded");if(!again)return;
     }

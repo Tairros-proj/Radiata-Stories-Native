@@ -1,7 +1,9 @@
 RADIATA STORIES - NATIVE PREVIEW
 
-Double-click Launch Radiata Stories.cmd to go straight to the Square Enix
-logo. To switch artwork, open New Game > Settings Menu > Textures. The
+Double-click Launch Radiata Stories.cmd. On a fresh install, choose your US
+CHD or ISO and leave it in place while setup continues in the background.
+See SETUP.txt for details. After installation the disc is no longer needed.
+To switch artwork, open Settings > Display > Textures at the title. The
 choice takes effect immediately and is saved for future launches.
 
   Original     Uses the game's built-in artwork from data/Original.
@@ -19,7 +21,7 @@ data/Custom, taking care not to overwrite existing work. See ASSET GUIDE.txt.
 
 This folder is self-contained for 64-bit Windows with Direct3D 11 graphics
 (including compatible integrated graphics) and an audio output device.
-No ISO, PS2 BIOS, boot ELF, ps2-recomp installation, or Python is needed to play.
+After installation no ISO, PS2 BIOS, boot ELF, ps2-recomp or Python is needed.
 Only copy/share original game assets where you have the necessary rights.
 
 Controls: arrows/WASD navigate; Enter, Space or X confirm menus; C/O circle.
@@ -44,7 +46,7 @@ between items. The title and settings use the same handler.
 Title hover/navigation keeps the original cursor animation and move sound;
 clicking another choice moves there before confirming it. Keyboard/controller
 input takes priority until the mouse moves again. Right-click is the shared
-Back action for submenus; from New Game settings it returns to the title.
+Back action for submenus; from title settings it returns to the title.
 Clicks outside the game image, during fades, or across screen transitions
 cannot confirm a new screen. Focus loss cancels pending mouse actions.
 
@@ -82,8 +84,13 @@ WHAT YOU CAN PLAY
 After the intro, leave the title menu idle for 30 seconds to see the idle
 movie. Finishing it or skipping it restarts the intro.
 
-Choose New Game to open the settings menus. Choose End to start the opening
-movie, followed by the native story at home, sparring, farewell, journey,
+Choose Settings on the title screen to adjust preferences. Switch tabs with
+Q/E, Tab, L1/R1 or a click. Up/Down selects a row. Left/Right or the arrows
+beside a value cycle its choices. Confirm or click a row to advance.
+Changes save automatically. Back, Circle, Esc or right-click returns.
+
+Choose New Game to start the opening movie directly. The story continues
+at home with sparring, the farewell, the journey,
 arrival at the arena and the pre-fight exchange with Ridley. Story skips
 continue at each connected scene boundary. Skipping the pre-fight scene
 still leads to the interactive first trial.
@@ -114,7 +121,8 @@ road up from the paved junction toward the Dova Region - Adien Region
 crossing. Ganz warns you if you take a wrong turn during the escort.
 Touching enemies starts a party battle. Tap Circle to approach and strike
 once. Tap again during the swing for the equipped follow-up. Holding Circle
-does not repeat. Cross guards, Square spends Volty, R1 toggles lock-on.
+does not repeat. Cross guards; tap Cross twice to backstep. Square spends
+Volty, R1 toggles lock-on.
 After a win, Cross or Circle speeds up the EXP tally. Once the level-up
 panels finish, press again to return to the field. Jack's defeat
 returns to the title after confirmation, so save before heading out.
@@ -140,6 +148,10 @@ have separate story requirements. Not all later quests are accessible.
 For Oleg's request, speak to him at Dawnbay Diner after it opens at
 17:00. Check the diner during closing hours (02:00 to before 17:00),
 then talk to him again after reopening. The inn save flag is in room 102.
+Once the party regroups, follow the Dova road toward Heliforde Gate.
+The caravan ambush and the return to Radiata Castle South Gate follow
+this route. Save flags are available along the way and inside the gate.
+The travel statues do not unlock fast travel at this stage.
 
 TRAINING
 
@@ -177,7 +189,7 @@ escape attempt is available in wild battles, not scripted encounters.
 Important items do not automatically trigger their story events.
 Friends: L1/R1 switches sort order, Left/Right changes page. Confirm a
 revealed name to read the profile. The new-entry flag is saved with Jack.
-Settings: End returns to the field menu. Texture changes made in the field
+Settings: Back returns to the field menu. Texture changes made in the field
 take effect on the next launch, without interrupting your current game.
 Load uses the Continue slots. Cancel returns to the field menu. Loading a
 slot replaces the current play session; save first to keep your progress.
@@ -197,10 +209,10 @@ card images. Keep this folder with the game when moving between PCs.
 
 PREFERENCES AND PACKAGE
 
-Graphics: choose Windowed or Borderless Fullscreen, VSync and optional FXAA.
+Display: choose Windowed or Borderless fullscreen, VSync and optional FXAA.
 Windowed launches center the game at 1920x1200 or smaller to fit the desktop.
 Resize or maximize the window to use more space.
-Resolution defaults to Auto, matching the game window within the renderer's
+Render Size defaults to Auto, matching the game window within the renderer's
 4096-pixel per-axis limit. Auto can lower rendering cost under sustained load.
 The other choices cap rendering at 720p, 1080p, 1440p or 2160p without
 changing the monitor's resolution or stretching the picture.
@@ -219,8 +231,9 @@ Battle Camera offers Manual and Homing. Vibration is stored but rumble is not
 implemented. Settings are saved in settings.txt and preserved by updates.
 
 Keep the whole Native folder together when moving the game to another PC.
-The launcher verifies program files and data/Original at startup. Do not
-edit those files. Your Custom files are separate from the verified payload.
+Normal launches verify program files and the startup scene and menus.
+Installation, updates and -CheckOnly verify all of data/Original, including
+later areas, movies and audio. Keep replacements in data/Custom.
 
 Launch.ps1 -CheckOnly checks the package without launching the game.
 Launch.ps1 -Hidden -Mute -Profile Original -RunSeconds 175 runs a bounded

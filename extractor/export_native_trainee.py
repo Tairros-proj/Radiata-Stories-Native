@@ -22,7 +22,15 @@ def map_payload(raw):
     require(ambient[-1]['opcode']==0 and all(c['opcode']==0x75 and c['flags'] in (0,130) and
             c['operands'][0]==0x880000 and c['operands'][2]>>16==12 for c in ambient[:-1]),
             'Unexpected map audio task')
-    return dict(ambient=ambient[:-1],audio=unpack_asset(member(raw,9)),startup=event(0))
+    # FSS tag 4 carries the installed environment colour at +0x10.
+    # It remains the camera's clear colour even without distance fog.
+    from native_scene_assets import records, scene_graph_layout
+    data=unpack_asset(member(raw,3))
+    start,_,end=next(r for r in records(data) if r[1]==b'FSS\0')
+    _,blocks=scene_graph_layout(data,start,end)
+    env,=(b['words'] for b in blocks if b['tag']==4)
+    return dict(ambient=ambient[:-1],audio=unpack_asset(member(raw,9)),startup=event(0),
+                environment_colour=env[4]&0xffffff)
 def sources():
     index=(EXTRACTED/'system-resources/file-0005.bin').read_bytes()
     g=unpack_asset(member((EXTRACTED/'resources/file-0186.bin').read_bytes(),500,member(index,0)))

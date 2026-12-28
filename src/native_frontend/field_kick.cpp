@@ -58,14 +58,35 @@ void FieldKick::reset(){
 
 void FieldKick::restore(scene::AnimationController& animation,uint64_t tick,uint32_t map,
                         const std::set<uint32_t>& claimed){
+    interrupted_.clear();
     const auto group=maps_.find(map);
     if(group==maps_.end())return;
     for(const auto& event:group->second)for(const auto& clip:event.open){
+        if(event.idle){
+            const auto root=animation.scene().find(clip.node);
+            scene::ClipRequest pose;
+            pose.markers=pose.descendants=true;
+            pose.mode=event.startIdle?scene::ClipMode::Loop:scene::ClipMode::Hold;
+            pose.first=event.idle->first;pose.last=event.idle->last;
+            animation.play(tick,root,pose);
+            continue;
+        }
         if(clip.first!=10||clip.last!=30)continue;
         scene::ClipRequest pose;
         pose.markers=true;
         pose.first=pose.last=claimed.contains(event.flag)?clip.last:clip.first;
         animation.play(tick,animation.scene().find(clip.node),pose);
+    }
+}
+
+void FieldKick::resumeProps(scene::AnimationController& animation,uint64_t tick){
+    for(auto it=interrupted_.begin();it!=interrupted_.end();){
+        if(!animation.complete(it->first,tick)){++it;continue;}
+        scene::ClipRequest idle;idle.markers=idle.descendants=true;
+        idle.mode=scene::ClipMode::Loop;
+        idle.first=it->second.first;idle.last=it->second.last;
+        animation.play(tick,it->first,idle);
+        it=interrupted_.erase(it);
     }
 }
 
@@ -125,7 +146,20 @@ void FieldKick::load(const std::filesystem::path& path){
                       r.speed>0&&r.speed<=8&&r.returnRange>0&&r.range>r.returnRange&&r.range<=4096&&
                       result.responses_.emplace(std::make_pair(map,actor),r).second,"Invalid kick response");
         }
-        checkKick(!(in>>tag),"Trailing field kick data");
+        if(in>>tag){
+            checkKick(tag=="RADIATA_PROP_LOOPS_V1"&&bool(in>>count)&&count<=seen.size(),"Invalid prop loops");
+            while(count--){
+                uint32_t map,id,first,last,initial;
+                checkKick(bool(in>>map>>id>>first>>last>>initial)&&first<last&&last<=65535&&initial<=1&&
+                          seen.contains({map,id}),"Invalid prop loop");
+                auto& entries=result.maps_.at(map);
+                auto& e=*std::find_if(entries.begin(),entries.end(),[id](const auto& event){return id==event.id;});
+                checkKick(!e.idle&&!e.flag&&e.open.size()==1&&e.close.empty(),"Unexpected prop loop owner");
+                e.idle=Clip{e.open.front().node,float(first),float(last)};
+                e.startIdle=initial!=0;
+            }
+            checkKick(!(in>>tag),"Trailing field kick data");
+        }
     }
     *this=std::move(result);
 }
@@ -181,9 +215,13 @@ bool FieldKick::tick(scene::AnimationController& animation,uint64_t tick,uint32_
     const auto slot=inventory.find(e->item);
     const auto previous=slot==inventory.end()?0u:slot->second;
     const uint32_t capacity=e->item?99u:99999999u;
-    const bool full=previous>=capacity||e->quantity>capacity-previous;
+    const bool full=e->item&&freeSpace?e->quantity>freeSpace(e->item):
+        previous>=capacity||e->quantity>capacity-previous;
     bool close=false;
-    for(const auto& clip:e->open){
+    if(e->idle){
+        const auto root=animation.scene().find(e->open.front().node);
+        if(!interrupted_.emplace(root,*e->idle).second)return true;
+    }else for(const auto& clip:e->open){
         if(!animation.complete(animation.scene().find(clip.node),tick))return true;
     }
     if(!chest)for(const auto& clip:e->close){
@@ -198,10 +236,10 @@ bool FieldKick::tick(scene::AnimationController& animation,uint64_t tick,uint32_
         // The lid's opening and rollback arcs are contiguous; if the bag
         // rejects the grant let it finish both arcs and remain retryable.
         if(chest&&full&&clip.first==10)request.last=e->close.front().last;
-        // A marked object is its own clock. Children inherit its transform,
-        // not its clip range; an already running response finishes first.
+        // Normally a marked object owns its clock. A looping prop interrupts
+        // the entire idle subtree, then resumes it when this clip finishes.
         request.markers=true;
-        request.replace=false;
+        request.replace=request.descendants=e->idle.has_value();
         animation.play(tick,animation.scene().find(clip.node),request);
     }
     std::cout<<"field_kick map="<<map<<" event="<<e->id<<" tick="<<tick<<" close="<<close<<'\n';

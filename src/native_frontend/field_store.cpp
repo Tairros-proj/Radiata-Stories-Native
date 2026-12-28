@@ -1,4 +1,5 @@
 #include "field_store.h"
+#include "field_menu.h"
 #include "gamepad.h"
 #include <algorithm>
 #include <cmath>
@@ -138,7 +139,8 @@ void FieldStore::initialize(const AssetProfiles& assets,FieldProgress& progress)
 }
 
 FieldStore::FieldStore(const AssetProfiles& assets,const gpu::TextureAssets& art)
-    :catalog_(load(assets)),gear_(assets),font_(assets.resolve("Config/dialogue-font.txt").path,art),choices_(assets,art){
+    :catalog_(load(assets)),assets_(assets),gear_(assets),font_(assets.resolve("Config/dialogue-font.txt").path,art),choices_(assets,art){
+    for(auto& [id,row]:FieldMenu::readItems(assets))rules_[id]={row.flags};
     loadUI(assets,art);
     // Merchant stock limits purchases only. F8 grants, field loot and
     // equipment removed from a slot can have a resale value independently.
@@ -220,10 +222,13 @@ float FieldStore::quantityOffset()const{
     return list().slots.at(29+selection_-first_).y-240.f-6.f;
 }
 
-void FieldStore::open(FieldProgress& progress,uint32_t cue){
+void FieldStore::open(FieldProgress& progress,uint32_t cue,const FieldSave* snapshot){
     if(!catalog_.stocks.contains(cue))throw std::runtime_error("Missing merchant inventory");
     merchant_=cue;
     progress_=&progress;
+    FieldSave fallback;
+    if(!snapshot){fallback.progress=progress;snapshot=&fallback;}
+    stock_=FieldMenu::itemCounts(assets_,*snapshot);
     page_=Choice;mode_=selection_=first_=0;started_=Clock::now();
     refresh();
 }
@@ -246,7 +251,7 @@ uint32_t FieldStore::price(uint32_t id)const{
 int FieldStore::available(uint32_t id)const{
     const auto balance=count(0),owned=count(id),unit=price(id);
     if(!unit)return 0;
-    if(!mode_)return int(std::min(balance/unit,itemLimit-std::min(owned,itemLimit)));
+    if(!mode_)return int(std::min(balance/unit,BagRule::space(rules_,stock_,id)));
     return int(std::min(owned,(moneyLimit-std::min(balance,moneyLimit))/unit));
 }
 void FieldStore::refresh(){
@@ -274,8 +279,8 @@ void FieldStore::trade(){
         auto& bag=progress_->inventory;
         auto& balance=bag[0];
         auto& owned=bag[id];
-        if(mode_==0){owned+=quantity;balance-=total;}
-        else {owned-=quantity;balance+=total;}
+        if(mode_==0){owned+=quantity;balance-=total;stock_[id]+=quantity;}
+        else {owned-=quantity;balance+=total;stock_[id]-=std::min(stock_[id],quantity);}
         std::cout<<"field_store action="<<catalog_.labels[mode_]<<" item="<<id<<" amount="<<quantity
                  <<" owned="<<owned<<" dagol="<<balance<<'\n';
         if(!owned)bag.erase(id);

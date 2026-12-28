@@ -153,6 +153,8 @@ public:
         if(programs>>tag)throw std::runtime_error("Trailing item program");
     }
     bool stealable(unsigned id)const{return stealable_.contains(id);}
+    bool guaranteedDrop(unsigned id)const{return itemNames_.contains(id)&&!stealable(id);}
+    unsigned personalLuck(const FieldSave& s,unsigned actor)const{return 999-headroom(s,actor)[3];}
     const std::string& itemName(unsigned id)const{return itemNames_.at(id);}
     std::vector<unsigned> theftTargets(const FieldSave& s)const{
         // 2e01a0..2e02c0 gives each occupied, unequipped stack one
@@ -241,22 +243,41 @@ private:
         else --s.itemChanges.at({1,id});
     }
 public:
+    // Task 8 spends one stack at launch; each live recipient resolves
+    // the payload against current HP/conditions on its own contact tick.
+    bool homing(unsigned id)const{
+        return canUse(id,true)&&(amount(id)||remedy(id)||recoveryTicks(id)||protection(id)||rules_.at(id).effect==Restore);
+    }
+    bool launchMedicine(FieldSave& s,unsigned id,unsigned actor)const{
+        if(!homing(id)||!eligible(s,id,actor,true))return false;
+        debit(s,id);
+        return true;
+    }
+    bool receiveMedicine(FieldSave& s,unsigned id,unsigned actor)const{
+        if(!homing(id)||!present(s,actor)||!s.campaign.actors.contains(actor)||s.campaign.actors.at(actor).hp<=0)return false;
+        return apply(s,id,actor,true);
+    }
     bool use(FieldSave& s,unsigned id,unsigned actor,bool battle=false)const{
         if(!eligible(s,id,actor,battle))return false;
         debit(s,id);
+        return apply(s,id,actor,false);
+    }
+private:
+    bool apply(FieldSave& s,unsigned id,unsigned actor,bool singleRecipient)const{
         const auto& rule=rules_.at(id);
+        const bool all=rule.all()&&!singleRecipient;
         auto& actors=s.campaign.actors;
         // The battle owns the active clock. Only the item debit persists.
         if(rule.effect==Regenerate)return true;
         if(remedy(id)||rule.effect==Immunity){
             for(const auto& [who,a]:actors)
-                if((rule.all()?present(s,who):actor==who)&&a.hp>0&&
+                if((all?present(s,who):actor==who)&&a.hp>0&&
                     (rule.effect==Immunity||validRemedy(s,id,who)))s.progress.setAilment(who,0);
             return true;
         }
         if(rule.effect==Heal){
             for(auto& [who,stats]:actors){
-                if(!(rule.all()?present(s,who):who==actor)||!injured(stats))continue;
+                if(!(all?present(s,who):who==actor)||!injured(stats))continue;
                 stats.hp+=std::min(stats.maxHp-stats.hp,int(rule.points));
             }
         }else if(rule.effect==Revive){

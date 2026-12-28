@@ -4,11 +4,18 @@ External tables are separate source assets, not runtime pointer maps. Slot
 order/zero-length placeholders follow the original descriptor; no magic scan.
 Format reference: pinned RadiataModdingTool (see THIRD_PARTY_ASSETS.txt).
 """
+from functools import lru_cache
 import struct
 from extract_radiata_assets import decompress
 
 
 def members(data, descriptor=None):
+    # Public callers may edit the result. A private single-slot lookup can
+    # borrow the index instead of rebuilding or copying all 3,050 offsets.
+    return _index(data, descriptor).copy()
+
+
+def _index(data, descriptor):
     table = data if descriptor is None else descriptor
     if len(table) < 8 or table[:4] != b'Kods':
         raise ValueError('Expected Kods member table')
@@ -23,15 +30,22 @@ def members(data, descriptor=None):
     if header > len(table):
         raise ValueError('Truncated Kods descriptor')
     base = header if descriptor is None else 0
+    # The offset table, payload extent and layout completely determine
+    # the spans. Never retain or hash the (sometimes 90 MiB) whole bank.
+    if count <= 4096 and isinstance(table, (bytes, bytearray)):
+        return _cached_spans(bytes(table[8:8+count*unit]), count, unit, shift, base, len(data))
+    return _spans(table[8:8+count*unit], count, unit, shift, base, len(data))
+
+
+def _spans(offsets, count, unit, shift, base, extent):
     sentinel = (1 << (unit * 8)) - 1
     starts = []
-    for i in range(count):
-        raw = int.from_bytes(table[8+i*unit:8+(i+1)*unit], 'little')
+    for raw in struct.unpack(f'<{count}{"H" if unit == 2 else "I"}', offsets):
         start = None if raw == sentinel else base + (raw << shift)
-        if start is not None and not base <= start <= len(data):
+        if start is not None and not base <= start <= extent:
             raise ValueError('Kods member outside resource')
         starts.append(start)
-    valid = [(i, at) for i, at in enumerate(starts) if at is not None] + [(count, len(data))]
+    valid = [(i, at) for i, at in enumerate(starts) if at is not None] + [(count, extent)]
     result = {}
     for (i, begin), (_, end) in zip(valid, valid[1:]):
         if end < begin:
@@ -39,6 +53,9 @@ def members(data, descriptor=None):
         if end > begin:
             result[i] = (begin, end)
     return result
+
+
+_cached_spans = lru_cache(maxsize=16)(_spans)
 
 
 def motion_bank(data):
@@ -87,7 +104,7 @@ def motion_bank(data):
 
 
 def member(data, slot, descriptor=None):
-    slots = members(data, descriptor)
+    slots = _index(data, descriptor)
     if slot not in slots:
         raise ValueError(f'Absent/empty Kods slot {slot}')
     start, end = slots[slot]
@@ -116,10 +133,22 @@ def keyed_slot(descriptor, identity):
     return matches[0]
 
 
+def _decode(data):
+    result, following = decompress(data)
+    if following:
+        raise ValueError('Explicit chained asset extraction required')
+    return result
+
+
+# Repeated character descriptors, schedules and event packets dominate
+# conversions. Cache by immutable content, never by path or resource ID.
+# Limit both input and decoded size: at most 16 MiB retained per worker.
+_decode_small = lru_cache(maxsize=32)(_decode)
+
+
 def unpack_asset(data):
-    if data[:3] in (b'SLZ', b'SLE'):
-        result, following = decompress(data)
-        if following:
-            raise ValueError('Explicit chained asset extraction required')
-        return result
-    return data
+    if data[:3] not in (b'SLZ', b'SLE'):
+        return data
+    if type(data) is bytes and 16 <= len(data) <= 262144 and struct.unpack_from('<I', data, 8)[0] <= 262144:
+        return _decode_small(data)
+    return _decode(data)

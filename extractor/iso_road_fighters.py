@@ -45,6 +45,7 @@ def _textures(src):
         "level-up": "Combat/HUD/LevelUp",
         "meters": "Combat/HUD/Meters",
         "fills": "Combat/HUD/Fills",
+        "ailments": "Combat/HUD/Ailments",
         "numbers": "UI/Menu/Numbers",
         **{f"portrait-{a}": f"UI/Menu/Portraits/{a:04d}" for a, _ in iso_recruits.roster(src)},
         **{f"items-{i}": f"UI/Inventory/items-{i}" for i in range(5)}
@@ -185,6 +186,48 @@ def _results(src):
     return ("\n".join(out)+"\n").encode()
 
 
+def _ailment_slots(src, bank):
+    """Read the common PAF window, its relative motions and the US icon table."""
+    from iso_battle_speech import Overlay
+    overlay = Overlay(src)
+    table = (overlay.imm(0x3f0804)<<16) + overlay.imm(0x3f080c)
+    panel, track = overlay.imm(0x3f09fc), overlay.imm(0x3f0aa0)
+    require((table, panel, track) == (0x3f3140, 250, 252), "Changed ailment controller")
+    (tick, n, payload), = frames(member(bank, panel))
+    require(not tick and n == 2, "Changed ailment window")
+    rows = [{}, {}]
+    apply_frame(payload, n, rows, None, menu=True)
+    require(all(row['selector'] == (24,36,49,0) and row['pivot'] == (0,0)
+                and not row['turn'] and row['left'] == row['right'] for row in rows),
+            "Unknown ailment material")
+    plate, icon = rows
+    def sprite(key, index, row, xy, uv, tint):
+        values = (*xy, *row['wh'], *row['scale'], *uv, *tint, *tint)
+        return f'{key} {index} ailments ' + " ".join(f"{v:.8g}" for v in values)
+    # Rows are not in ID order. The foreground inherits alpha from the
+    # authored icon, not the padding byte next to the three colour channels.
+    ids = set()
+    for i in range(10):
+        effect, u, v, r, g, b = overlay.get(table + 12*i, 'IHH3B')
+        if effect == 0xffffffff:
+            break
+        require(1 <= effect <= 9 and effect not in ids, "Invalid ailment lookup")
+        ids.add(effect)
+        yield sprite(panel, effect, icon, icon['xy'], (u,v), (r,g,b,icon['left'][3]))
+    require(len(ids) == 9 and effect == 0xffffffff, "Incomplete ailment lookup")
+    # The two layers move as a unit. Preserve sparse ticks: 10..55 is a
+    # long rest, not a single frame in a rapidly repeating tremor.
+    x, y = plate['xy']
+    for tick, count, data in frames(member(bank, track)):
+        moves = list(struct.iter_unpack('<IIhh', data))
+        require(count == len(moves) == 2 and moves[0][:2] == (0,32)
+                and moves[1] == (1,*moves[0][1:]), "Unknown ailment motion")
+        x += moves[0][2]
+        y += moves[0][3]
+        yield sprite(track, tick, plate, (x,y), plate['uv'], plate['left'])
+    require((x,y) == plate['xy'] and tick == 55, "Incomplete ailment motion")
+
+
 def _hud(src):
     # Retail result messages and three personal growth curves. Initial total
     # experience is distinct from the EXP earned since joining the party.
@@ -219,12 +262,11 @@ def _hud(src):
             out.append(" ".join(map(str,totals)))
     bank = src.external(203, 10, 4)
     # 112 is the parent of the four independent character result cards.
-    # Only the active sprites are published, not the unused order icons,
-    # disabled status overlays or scrolling arrows.
+    # Include the status anchors, not the unused order icons or scroll arrows.
     records = []
     for panel, count, slots in (
-            (68, 27, [*range(9), *range(18,24)]), (100, 7, range(7)),
-            (106, 29, range(27)), (112, 12, range(4,8)), (114, 14, range(13)),
+            (68, 27, [*range(9), *range(18,27)]), (100, 7, range(7)),
+            (106, 29, range(27)), (112, 12, range(4,8)), (114, 14, range(14)),
             (120, 19, range(19))):
         rows = _panel(bank, panel, count)
         for slot in slots:
@@ -236,9 +278,11 @@ def _hud(src):
             image, plane, clut, blend = r.get("selector",(24,255,1,0))
             require(image == 24 and not blend, "Unexpected results material")
             tex = "-" if plane == 255 else {
-                (44,1):"paper", (44,33):"fills", (44,65):"meters", (44,97):"leader"}[plane,clut]
+                (44,1):"paper", (44,33):"fills", (44,65):"meters", (44,97):"leader",
+                (36,49):"ailments"}[plane,clut]
             values = (x, y, *r["wh"], *r["scale"], *r.get("uv",(0,0)), *r["left"], *r["right"])
             records.append(f'{panel} {slot} {tex} ' + " ".join(f"{x:.8g}" for x in values))
+    records.extend(_ailment_slots(src, bank))
     return ("\n".join([*out, str(len(records)), *records])+"\n").encode()
 
 
@@ -283,6 +327,15 @@ def _contact(rows, duration, repeats=None):
     if contacts[0][1] == 255:
         require(len(contacts) > 1 and contacts[0][0] == contacts[1][0], "Detached road strike reset")
         contacts.pop(0)
+    if len(contacts)>3:
+        # Later melee pairs reopen contact, independently of the combo gate.
+        require(repeats is not None and len(contacts)%2==1 and len(contacts)<=17 and
+                [v for _,v in contacts[:-1]]==[0,255]*((len(contacts)-1)//2),
+                'Unpaired road contact edges')
+        frames=[t for t,_ in contacts[:-1]]
+        require(frames==sorted(set(frames)) and frames[-1]<=duration,'Invalid road contact sequence')
+        repeats.extend(frames[2:])
+        contacts=contacts[:2]
     require(len(contacts) in (2, 3) and contacts[0][1] == 0 and contacts[1][1] == 255,
             "Missing road contact interval")
     # A clear on the end marker follows the authored HFAS duration.
@@ -535,13 +588,17 @@ def extra_strikes(src):
     support action, summon or effect-53 follow-up as an independent opener.
     """
     from iso_road_decisions import _roster
-    from iso_scenes import EVENT_ENEMIES
+    from iso_scenes import EVENT_ENEMIES, DUEL_ENEMIES
     from native_combat_action_profile import action_profile, selection_key
     from native_combat_techniques import techniques
-    # Personal event enemies (Baade) are not in the field policy roster.
-    # Only publish the data; AI eligibility remains with their own script.
-    for actor,model in sorted({(k&65535,m) for k,m in EVENT_ENEMIES if k&65535 < 1000}):
-        pages = techniques(unpack_asset(member(unpack_asset(src.read(183)),actor)))['sections']
+    # Resident duels and personal event enemies do not enter the field
+    # monster selector. Bind one schedule per underlying actor/clip even
+    # when several instances share it (e.g. the heavy guards).
+    actors={(k&65535,m) for k,m in EVENT_ENEMIES if k&65535 < 1000}
+    actors.update((k&65535,m) for k,m in DUEL_ENEMIES)
+    table=unpack_asset(src.read(183))
+    for actor,model in sorted(actors):
+        pages = techniques(unpack_asset(member(table,actor)))['sections']
         page, = (p for p in pages if all(x in (0,y) for x,y in zip(p['selectors'],selection_key(model,None))))
         profile = action_profile(page['actions'],page['default_actions'])
         for row in profile['entries']:
@@ -729,9 +786,9 @@ def fighters(src):
                     # A non-striking action (137,139,297) is not an AI
                     # follow-up attack, even if it carries a cleanup marker.
                     alternate=25
-            # 1022:26 summons another unit (D2/4.18) and has no attack
+            # Clip 26 for these actors summons another unit (D2/4.18) and has no attack
             # marker. Keep it out of the direct strike selector.
-            if actor==1022 and alternate==26:
+            if actor in (1022,1023) and alternate==26:
                 actions=motion_combat_commands(unpack_asset(member(bank,53)))['commands']
                 require(any(r['opcode']==0xd2 for r in actions) and not any(r['opcode']==0xa0 for r in actions),
                         'Changed mine reinforcement action')

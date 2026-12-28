@@ -27,7 +27,7 @@ public:
         bool due(unsigned age)const{return std::binary_search(frames.begin(),frames.end(),age);}
         unsigned threshold(float gap,unsigned hp,unsigned maxHp,bool alerted=false)const{
             if(!(gap>=0)||gap>=farLimit||!hp||hp>maxHp)return 100;
-            if(uint64_t(hp)*100/maxHp<=lowHp)return gap<nearLimit?lowRoll:100;
+            if(lowHp&&uint64_t(hp)*100/maxHp<=lowHp)return gap<nearLimit?lowRoll:100;
             if(gap<nearLimit)return alerted?alertNear:nearRoll;
             return alerted?alertFar:farRoll;
         }
@@ -71,7 +71,7 @@ private:
                      >>c.alertCount>>c.alertRange>>c.lowHp>>c.nearLimit>>c.farLimit
                      >>c.nearRoll>>c.farRoll>>c.alertNear>>c.alertFar>>c.lowRoll
                      >>c.firstMarker>>c.pastMarker>>n));
-            check(actor>=1000&&actor<2000&&c.helper==actor&&c.cap>1&&c.cap<=8
+            check(actor>=1000&&actor<2000&&c.helper==actor&&c.cap>1&&c.cap<=10
                   &&c.clip>=25&&c.clip<=255&&c.duration&&c.duration<65536
                   &&c.entryClip&&c.entryClip<=255&&c.entryDuration&&c.entryDuration<65536
                   &&c.alertCount&&c.alertCount<=5&&std::isfinite(c.alertRange)&&c.alertRange>0&&c.alertRange<65536

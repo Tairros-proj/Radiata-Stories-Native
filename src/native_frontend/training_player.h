@@ -93,7 +93,9 @@ private:
     float orbit_=0;
     bool close_=false,locked_=false;
     int goal_=1,hits_=0,misses_=0,counter_=0,charge_=0,chargeTo_=0,delay_=0,pending_=0;
-    int lastTap_=0,backstep_=0,flash_=0,shake_=0;
+    int flash_=0,shake_=0;
+    BackstepInput backstep_;
+    bool counterStrike_=false;
     bool guard_=false;
     BattleInput input_;
     AttackCommand command_;

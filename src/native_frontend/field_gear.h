@@ -313,7 +313,7 @@ public:
         auto incoming=s.itemChanges.find({1,id}),outgoing=s.itemChanges.find({1,old});
         const auto loose=[&](unsigned k){return bag.contains(k)?bag.at(k):0u;};
         if(id&&!loose(id)&&(incoming==s.itemChanges.end()||incoming->second<=0))return false;
-        if(old&&loose(old)>=99)return false;
+        if(old&&loose(old)>=100)return false; // weapon copies use individual rows
         const auto before=bonus(slots);
         slots[slot]=id;
         const auto after=bonus(slots);

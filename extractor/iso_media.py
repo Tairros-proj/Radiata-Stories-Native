@@ -7,9 +7,11 @@ when a scene combines or skips lines originating in different voice banks.
 """
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,7 +27,7 @@ from radiata_archive import keyed_slot, member, members, unpack_asset
 MOVIES = {"Movies/idle.pss": 13, "Movies/opening.pss": 14}
 # Independent track loops and cross-period sustained gates share one
 # source sequence, but require separate native playback heads.
-AMBIENT_LAYERS = {183: ((0,False),(0,True),1), 223:(0,1)}
+AMBIENT_LAYERS = {183: ((0,False),(0,True),1), 223:(0,1), 316:(0,1)}
 # Inclusive native clip interval, followed by the first external voice key.
 LINE_RUNS = {
     "opening": ((1, 13, 10201001),),
@@ -42,6 +44,9 @@ LINE_RUNS = {
     "escort": ((1, 25, 20101001), (26, 31, 20102001)),
     "arrival": ((1, 5, 20201001),),
     "gate": ((1, 6, 20301001),),
+    "summons": ((1, 8, 30101001), (9, 35, 30201001), (36, 47, 30301001)),
+    "helencia": ((1, 8, 30401001), (9, 10, 30402001), (11, 21, 30403001)),
+    "elfborder": ((1, 26, 30501001),),
 }
 # Resource ID -> external Kods descriptor slot in file 5.
 DESCRIPTORS = {176: 29, 177: 28, 178: 27, 179: 26, 180: 30, 188: 31}
@@ -50,19 +55,24 @@ DESCRIPTORS = {176: 29, 177: 28, 178: 27, 179: 26, 180: 30, 188: 31}
 # Preserve both tracks of the chant and all three of the spray, including
 # their different sample periods. The runtime can stop an interrupted cast
 # earlier; the conversion boundary is not a gameplay timer.
-CAST_LIMIT = {104: 60, 108: 120, 196: 120}
+# Bubble Frogger's looping spray is started on frame 33 and stopped on
+# frame 120. Bound both tracks to the owner's 87-tick playback window.
+CAST_LIMIT = {104: 60, 108: 120, 109: 87, 196: 120}
 
 
 def converter() -> Path:
     """Use the shipped helper or the Release build; no PATH lookup."""
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys.executable).parent / "bin/radiata_export_media.exe"
+        if not bundled.is_file():
+            raise FileNotFoundError(f"Missing media decoder: {bundled}. Restore the complete Native package.")
+        return bundled.resolve()
     override = os.environ.get("RADIATA_MEDIA_TOOL")
     scripts = Path(__file__).resolve().parent
     candidates = [Path(override)] if override else [
         scripts / "bin/radiata_export_media.exe",
         scripts.parent / "work/native-host-20261101/build/Release/radiata_export_media.exe",
     ]
-    if getattr(sys, "frozen", False) and not override:
-        candidates.insert(0, Path(sys.executable).parent / "bin/radiata_export_media.exe")
     for path in candidates:
         if path.is_file():
             return path.resolve()
@@ -107,9 +117,9 @@ def recipe(name: str) -> tuple:
         return "common", int(m[1])
     if m := re.fullmatch(r"Audio/Effects/Opening/cue-([0-9]+)\.wav", name):
         return "legacy-opening", int(m[1])
-    if m := re.fullmatch(r"Audio/Effects/Escort/bank-(021|454)/cue-(183|223)-layer-([0-2])\.wav",name):
-        bank,cue,layer=map(int,m.groups())
-        if (bank,cue) not in ((21,183),(454,223)) or layer>=len(AMBIENT_LAYERS[cue]):
+    if m := re.fullmatch(r"Audio/Effects/(Escort|Summons)/bank-(021|454|819)/cue-(183|223|316)-layer-([0-2])\.wav",name):
+        bank,cue,layer=map(int,m.groups()[1:])
+        if (m[1],bank,cue) not in (('Escort',21,183),('Escort',454,223),('Summons',819,316)) or layer>=len(AMBIENT_LAYERS[cue]):
             raise ValueError('Invalid ambient track')
         return "map",background_resource_id(bank),cue,AMBIENT_LAYERS[cue][layer]
     if m := re.fullmatch(r"Audio/Effects/[\w-]+/[Bb]ank-([0-9]+)/cue-([0-9]+)\.wav", name):
@@ -186,6 +196,13 @@ class SoundSource:
             resource, key, cue, direct = args
             bank = self.keyed(resource, key)
             options.update(direct=direct, banked=resource != 180)
+            if (resource,key,cue,direct)==(180,30201025,0,True):
+                # Dormant alternative 502/2 page 24 has both a neutral VSC
+                # and an all-zero ADPCM voice. Preserve the original duration.
+                from native_lip_assets import decode_voice_markers
+                if decode_voice_markers(bank,25506)!=dict(first_tick=0,ends=[0],values=[0]):
+                    raise ValueError('Unexpected vocal markers on the silent alternative')
+                options['silent_speech']=True
         elif kind == "map":
             resource, cue, *layers = args
             if layers:options.update(layer=layers[0])
@@ -197,7 +214,11 @@ class SoundSource:
             options.update(controlled=cue > 2, banked=cue > 2)
             if cue in CAST_LIMIT:
                 options.update(stop_tick=CAST_LIMIT[cue])
-            if cue == 187:
+            if cue == 264:
+                # Hunterwolf's call uses program 2312 from the active
+                # battle map (69), absent from the common sample bank.
+                options.update(linked_bank=unpack_asset(member(self.disc.resource(background_resource_id(69)), 9)))
+            elif cue == 187:
                 # Track 2 selects program 2179 from the arena, not the
                 # common bank. All six supported arenas share this sample.
                 options.update(linked_bank=unpack_asset(member(self.disc.resource(background_resource_id(15)), 9)))
@@ -214,7 +235,23 @@ class SoundSource:
         return wav_bytes(*render(bank, self.csm, cue, **options))
 
 
-def stream(disc: Disc, scratch: Path, dest: Path, mode: str, resource: int, tool: Path):
+def _deliver(decoded: Path, dest: Path, *, last: bool):
+    # Windows rename never replaces an existing target. Only move the last
+    # copy: aliases are independent files, never links to each other.
+    if last and os.name == "nt":
+        try:
+            decoded.rename(dest)
+            return
+        except OSError as error:
+            if error.errno != errno.EXDEV and getattr(error, "winerror", None) != 17:
+                raise
+    # Different volumes, or a platform where rename would allow overwrite.
+    with decoded.open("rb") as src, dest.open("xb") as out:
+        shutil.copyfileobj(src, out, length=1024 * 1024)
+
+
+def stream(disc: Disc, scratch: Path, dest: Path, mode: str, resource: int, tool: Path,
+           *, aliases=()):
     """Convert one source extent at a time. Use ASCII names inside scratch:
     the release C++ converter predates the launcher's Unicode path support.
     """
@@ -227,31 +264,41 @@ def stream(disc: Disc, scratch: Path, dest: Path, mode: str, resource: int, tool
         subprocess.run([str(tool), mode, "source.bin", "decoded.bin"], cwd=folder,
                        check=True, stdout=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        with (Path(folder) / "decoded.bin").open("rb") as src, dest.open("xb") as out:
-            while chunk := src.read(1024 * 1024):
-                out.write(chunk)
+        decoded = Path(folder) / "decoded.bin"
+        for alias in aliases:
+            _deliver(decoded, alias, last=False)
+        _deliver(decoded, dest, last=True)
 
 
 def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]) -> None:
     """Write only the requested files under a caller-owned fresh staging root."""
-    requests = {name: recipe(name) for name in sorted(wanted)}
+    # Deduplicate only identical conversion plans, including mode, bank and
+    # layer. A title and a story request can use different loop offsets for
+    # the same disc resource. Never consult previously installed media.
+    requests = {}
+    for name in sorted(wanted):
+        requests.setdefault(recipe(name), []).append(name)
     if not requests:
         return
     disc = Disc(iso)
     scratch.mkdir(exist_ok=True, parents=True)
     sound = tool = None
-    for n, (name, plan) in enumerate(requests.items(), 1):
-        if len(requests) > 30 and (n % 50 == 0 or plan[0] in ('movie', 'music', 'story-music')):
-            print(f'  Media {n}/{len(requests)}: {name}', flush=True)
-        dest = output / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for plan, names in requests.items():
+        count += len(names)
+        if len(wanted) > 30 and (count % 50 < len(names) or plan[0] in ('movie', 'music', 'story-music')):
+            print(f'  Media {count}/{len(wanted)}: {names[0]}', flush=True)
+        destinations = [output / name for name in names]
+        for dest in destinations:
+            dest.parent.mkdir(parents=True, exist_ok=True)
         if plan[0] in ("movie", "music", "story-music"):
             if tool is None:
                 tool = converter()
-            stream(disc, scratch, dest, *plan, tool)
+            stream(disc, scratch, destinations[0], *plan, tool, aliases=destinations[1:])
         else:
             if sound is None:
                 sound = SoundSource(disc)
             payload = sound.render(*plan)
-            with dest.open("xb") as file:
-                file.write(payload)
+            for dest in destinations:
+                with dest.open("xb") as file:
+                    file.write(payload)

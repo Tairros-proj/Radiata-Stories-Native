@@ -123,7 +123,7 @@ private:
         void place(scene::AnimationController&,uint64_t);
     };
     std::vector<WorkProp> workProps_;
-    void schedule(scene::AnimationController&,uint64_t,uint32_t,const FieldProgress&,scene::Vec3);
+    void schedule(scene::AnimationController&,uint64_t,const scene::FieldMesh&,const FieldProgress&,scene::Vec3);
     int lastSecond_=-1;
     struct Pool {unsigned id,active;std::vector<uint32_t> options;};
     std::vector<Pool> pools_;

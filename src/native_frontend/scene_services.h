@@ -4,9 +4,16 @@
 #include "screen_effects.h"
 #include "combat_setup.h"
 #include <functional>
+#include <iosfwd>
 #include <set>
 namespace radiata::frontend {
-struct FieldHandoff {uint32_t map,point;std::optional<std::array<float,4>> placement;};
+struct FieldHandoff {
+    uint32_t map,point;
+    std::optional<std::array<float,4>> placement;
+    uint32_t bannerTicks=0;
+    // Point zero resumes a walk-on event, rather than entering a new map.
+    uint32_t resolvePoint(uint32_t originMap,uint32_t originPoint)const;
+};
 struct BattleHandoff {
     uint32_t map=0,bgm=0,eventFile=0,eventScript=0,script=0,options=0;
     struct Condition {uint32_t slot,preset,parameter;};
@@ -22,6 +29,13 @@ class SceneServices:public scene::ScriptHost {
 public:
     SceneServices(const scene::Scene&,std::shared_ptr<SceneAudio>);
     void loadWorld(const std::filesystem::path&);
+    void loadPersonalGear(const std::filesystem::path&);
+    void loadPersonalGear(std::istream&);
+    void updateSpatial(const scene::Frame&,size_t camera);
+    void spatialEffect(size_t node,uint32_t bank,uint32_t cue,uint8_t volume,uint32_t tag){
+        sources_.push_back({node,audio_->spatialEffect(bank,cue,volume,tag)});
+    }
+    scene::Vec3 environmentColour(double tick)const;
     void request(const std::string&,std::span<const int32_t>,double)override;
     bool busy(const std::string&,uint32_t,double)override;
     int32_t query(const std::string&,uint32_t,double)override;
@@ -53,11 +67,12 @@ public:
     // Event-local journal; replacing it on skip prevents duplicate grants
     // if the player skips between two item notifications.
     std::map<std::pair<uint32_t,uint32_t>,int32_t> itemChanges;
+    std::map<uint32_t,std::array<uint32_t,4>> personalGear;
     std::map<uint32_t,uint32_t> equippedItems;
     // Prepared battle ownership, NOT a running fight. Unknown base stats/AI
     // are never fabricated to execute this handoff.
     std::optional<BattleHandoff> battle;
-    bool widescreen=false,listenerIsCamera=false;
+    bool widescreen=false,listenerIsCamera=true;
     std::array<int32_t,5> clock{};
     std::optional<bool> clockRunning; // absent: preserve the incoming field setting
     std::map<uint32_t,uint32_t> collision;
@@ -70,7 +85,15 @@ public:
 private:
     const scene::Scene& world_;
     std::shared_ptr<SceneAudio> audio_;
+    std::optional<std::pair<uint32_t,uint32_t>> locationBanner_;
+    std::map<uint32_t,int32_t> skipLocals_;
+    int32_t clockTicks()const;
+    void commitClock(int32_t ticks);
     uint32_t effectBank_=0;
+    struct SpatialSource {size_t node;uint32_t ticket;};
+    std::vector<SpatialSource> sources_;
+    struct ColourRamp {scene::Vec3 from{},to{};double start=0,duration=0;};
+    std::optional<ColourRamp> colour_;
     std::optional<BattleHandoff> preparingBattle_;
     std::vector<scene::CombatSetupOperation> combatInitialization_;
     std::set<std::pair<uint32_t,uint32_t>> absentTasks_;

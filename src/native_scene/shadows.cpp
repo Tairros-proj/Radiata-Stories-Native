@@ -46,7 +46,14 @@ ProjectedShadows::ProjectedShadows(const Scene& s,const std::filesystem::path& p
             l.attenuate=attenuate!=0;l.bounded=bounded!=0;l.legacy=false;
             check(l.nearDistance>0&&l.farDistance>0&&l.falloff<=2&&std::isfinite(l.coneInverse)&&l.coneInverse>=0,"Invalid shadow attenuation");}
         else check(bool(in>>l.opacity)&&l.farDistance>l.nearDistance&&l.nearDistance>=0,"Invalid legacy shadow light");
-        l.node=s.find(name);l.target=s.find(actor);check(l.type<=2&&std::isfinite(l.nearDistance)&&std::isfinite(l.farDistance)&&l.cosine>=-1&&l.cosine<=1&&l.opacity>=0&&l.opacity<=1,"Invalid shadow light parameters");lights_.push_back(l);}
+        l.node=s.find(name);l.target=s.find(actor);check(l.type<=2&&std::isfinite(l.nearDistance)&&std::isfinite(l.farDistance)&&l.cosine>=-1&&l.cosine<=1&&l.opacity>=0&&l.opacity<=1,"Invalid shadow light parameters");
+        // Mines reuse SUN lights without a sky. Preserve interior ambient
+        // compensation there, but use the authored opacity in open sunlight.
+        if(!l.type&&name.starts_with("Map/")&&name.find("/WLD_SUN")!=std::string::npos){
+            const auto sky=name.substr(0,name.rfind('/'))+"/WLD_sky";
+            l.outdoorSun=std::any_of(s.nodes.begin(),s.nodes.end(),[&](const auto& n){return n.mesh>=0&&n.name.starts_with(sky);});
+        }
+        lights_.push_back(l);}
     check(bool(in>>count)&&count<=1024,"Invalid shadow receivers");std::vector<size_t> roots;
     for(size_t i=0;i<count;++i){check(bool(in>>std::quoted(name)),"Missing shadow receiver");roots.push_back(s.find(name));}
     check(!(in>>name),"Trailing shadow catalog data");
@@ -103,7 +110,7 @@ void ProjectedShadows::append(std::vector<ShadowDraw>& draws,const Frame& f,Vec3
     // Native plane offset follows the source receiver bias; depth bias is
     // handled by the GPU rasterizer and does not alter silhouette geometry.
     (*plane)[3]-=c.offset;
-    struct Candidate {Vec4 light;float alpha;};std::vector<Candidate> candidates;
+    struct Candidate {Vec4 light;float alpha;bool outdoorSun;};std::vector<Candidate> candidates;
     for(const auto& l:lights_){if(!f.nodes[l.node].visible)continue;auto pos=location(f.hierarchy[l.node]),target=location(f.hierarchy[l.target]);auto dir=sub(pos,target);
         const float length=std::sqrt(dot(dir,dir));if(length<1e-5f)continue;for(auto& x:dir)x/=length;
         float alpha=l.opacity;Vec4 light{dir[0],dir[1],dir[2],0};
@@ -123,8 +130,8 @@ void ProjectedShadows::append(std::vector<ShadowDraw>& draws,const Frame& f,Vec3
             }
             light={pos[0],pos[1],pos[2],1};}
         float dp=0;for(size_t i=0;i<4;++i)dp+=(*plane)[i]*light[i];if(std::abs(dp)<1e-6f||alpha<=.001f)continue;
-        candidates.push_back({light,alpha});}
+        candidates.push_back({light,alpha,l.outdoorSun});}
     std::stable_sort(candidates.begin(),candidates.end(),[](auto a,auto b){return a.alpha>b.alpha;});
-    for(size_t i=0;i<std::min(size_t(c.lights),candidates.size());++i)draws.push_back({c.node,projection(*plane,candidates[i].light),std::clamp(c.opacity*candidates[i].alpha*alphaScale,0.f,1.f)});
+    for(size_t i=0;i<std::min(size_t(c.lights),candidates.size());++i)draws.push_back({c.node,projection(*plane,candidates[i].light),std::clamp(c.opacity*candidates[i].alpha*alphaScale,0.f,1.f),candidates[i].outdoorSun});
 }
 }

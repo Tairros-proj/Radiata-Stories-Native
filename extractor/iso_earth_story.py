@@ -132,7 +132,9 @@ def _lines(disc):
     from native_dialogue_windows import roster_names
     names = roster_names(disc.resource(18), alphabet(disc.resource(26)))
     voices = {}
-    for _, _, _, _, event, rows, messages in _records(disc):
+    from iso_caravan import messages as caravan_messages
+    from itertools import chain
+    for _, _, _, _, event, rows, messages in chain(_records(disc),caravan_messages(disc)):
         for cue, key, base in _requests(event, rows):
             tokens = messages[key]
             speaker, = [t['actor'] for t in tokens if t['op'] == 'speaker']
@@ -164,6 +166,32 @@ def voice_keys(disc):
 
 def voice_path(key):
     return f'Audio/Voice/Earth/clip-{key:08d}.wav'
+
+
+def story_media(disc, events):
+    """Exact page, voice, timing and audio inputs for staged 501 field events.
+
+    Enumerate requests from EVD, not a numerical range of the voice archive.
+    A dictionary speaker has no model but can still own a spoken line.
+    """
+    from iso_caravan import source, audio
+    from iso_story_tables import field_effect_path, track_path
+    bindings = {cue: voice for cue, _, _, voice in _lines(disc)}
+    wanted = {STORY, 'Config/escort-audio.txt', 'Config/escort-voices.txt',
+              'Config/escort-speech-markers.txt',
+              *(f'Config/field-pages.{ext}' for ext in ('txt','rdialogue','rlayout','rtiming'))}
+    for event in events:
+        rows, _ = source(disc, event)
+        for cue, _, _ in _requests(event, rows):
+            require(cue in bindings, f'Unlinked 501/{event} field page {cue}')
+            if voice := bindings[cue]:
+                wanted.add(voice_path(voice[0]))
+        for action in audio(rows).values():
+            if action[0] == 'music' and action[2]:
+                wanted.add(track_path('escort', action[2]))
+            elif action[0] in ('sound', 'sound-actor'):
+                wanted.add(field_effect_path(*action[1:3]))
+    return wanted
 
 
 
@@ -226,6 +254,28 @@ def _quest(disc):
     source = member(bank,1)
     local = {n:label for n,label,_,_ in symbols(source)}
     talk = {p:(o,w) for p,o,_,_,w in commands(member(bank,4))}
+    # The resting branch goes straight to ordinary duty text, bypassing
+    # even a first introduction. The introduction returns before the job.
+    require(talk[0xfc]==(2,[0x8700000b,0x110000,3]) and talk[0x130]==(2,[38])
+            and talk[0x13c]==(20,[0x210,1,0x1d000000]) and talk[0x14c]==(20,[0xf16,1,1])
+            and talk[0x15c]==(2,[0x8200000c,1,0]) and talk[0x16c]==(20,[0xf27,0x1d000000,1])
+            and talk[0x18c]==(0x89,[8]) and talk[0x194]==(2,[793]),
+            'Changed first meeting or off-duty precedence')
+    from iso_road_encounters import _appointments
+    from iso_scenes import WALKABLE_MAPS
+    shifts=unpack_asset(member(disc.resource(185),resident,member(disc.resource(5),7)))
+    resting=[]
+    for area,begin,stop,slot,kind,tag in _appointments(commands(member(shifts,1)),WALKABLE_MAPS):
+        require(area==31 and slot==1,'Changed bartender appointment')
+        script=member(member(bank,2 if kind==2 else 0),tag)
+        activity,={w[2] for _,o,_,_,w in commands(script) if o==20 and w[:2]==[0xf20,0x11000000]}
+        if activity==talk[0xfc][1][2]:
+            if resting and begin==resting[-1][1]:
+                resting[-1]=(resting[-1][0],stop)
+            else:
+                resting.append((begin,stop))
+    require(resting,'Missing bartender rest period')
+    welcome=' '.join(map(str,[resident,0x20000+resident,len(resting),*[v for r in resting for v in r]]))
     require(talk[0x1c0] == (2,[0x81000072,272,0]) and talk[0x398] == (2,[0x1000050,353,1])
             and talk[0x3a8] == (2,[0x1000035,325,1]), 'Changed pub quest progression')
     _, offer = talk[0x464]
@@ -340,7 +390,11 @@ def _quest(disc):
     branch(0,3,0,{},[at(0x584),at(0x594)],{report:1},award=item,full=at(0x76c))
     branch(0,4,0,{},[at(0x74c)],{report:1})
     branch(inner,0,resident,{272:1,353:1,report:1,retry:1},[at(0x834)],{retry:0},award=item,full=at(0x76c))
-    branch(inner,0,resident,{272:1,353:1,report:1},[at(0x7c8)])
+    # Both answers commit property 18=2 and jump back to regular duty on
+    # subsequent visits. The adjacent page 30 block has no incoming edge.
+    require(talk[0x4e8]==(2,[0x7ffff36,0x120000,2]) and talk[0x4f8]==(2,[0x70000b4,0x120000,3])
+            and talk[0x574]==talk[0x73c]==talk[0x7d8]==(20,[0xf20,0x12000000,2])
+            and talk[0x75c]==(20,[0xf20,0x12000000,3]), 'Changed bartender report or retry')
     # Only property 15 (conversation count) expires. Story bits and
     # property 18 (e.g. the bartender's report) are NOT part of the reset.
     cooldowns = []
@@ -427,8 +481,7 @@ def _quest(disc):
                         and task[0x1d8]==(20,[0xf21,0xf000000,1]),'Changed Clive follow-up')
                 speak({third:0},[1],{third:1})
             speak({},[1 if actor==3 else 2])
-    from iso_road_encounters import elder_assignment, _appointments
-    from iso_scenes import WALKABLE_MAPS
+    from iso_road_encounters import elder_assignment
     index = disc.resource(5)
     def dialogue(actor,bank,pcs):
         task = {p:(o,w) for p,o,_,_,w in commands(member(bank,4))}
@@ -494,6 +547,8 @@ def _quest(disc):
     append_notices(disc, letters, names, bind, branch,turns)
     stages=[]
     append_jobs(disc, letters, names, bind, branch, stages)
+    from iso_caravan import append
+    append(disc,branch)
     # The diner owner comments on both directions of the fixture's
     # hinge. The second phase requests a separate event (0x12a).
     data=disc.resource(inner+206)
@@ -517,12 +572,14 @@ def _quest(disc):
         reactions.append(f'{inner} 202 {phase} {resident} {0x100000+resident*32+3}')
     return lines, [f'RADIATA_FIELD_BRANCHES_V1 {len(rules)} {retry}',*rules,
                    f'RADIATA_FIELD_COOLDOWNS_V1 {len(cooldowns)}',*cooldowns,
-                   f'RADIATA_FIELD_INTERACTIONS_V1 {len(turns)} {len(reactions)}',*turns,*reactions], stages
+                   f'RADIATA_FIELD_INTERACTIONS_V1 {len(turns)} {len(reactions)}',*turns,*reactions,
+                   'RADIATA_FIELD_GREETINGS_V1 1',welcome], stages
 
 
 def append_dialogue(disc, bank, actions, cues, names):
     from export_native_postcombat_dialogue import compile_runs
-    for cue, name, tokens, voice in (*_lines(disc), *_quest(disc)[0]):
+    from iso_field_transports import warnings
+    for cue, name, tokens, voice in (*_lines(disc), *_quest(disc)[0], *warnings(disc)):
         require(cue not in cues, 'Duplicate quest cue')
         # compile_runs links local voice IDs; replace its one-page scratch
         # namespace with the persistent shared story voice binding.
@@ -549,14 +606,13 @@ def _float(word):
 def _stages(disc):
     """Snapshot absolute world poses at speech waits, not debug starts.
 
-    The two departure instances of the same character alternate visibility
-    between camera cuts. Bind only the visible copy to the shared field rig.
+    The caravan instead derives its anchors from the live shot sequence,
+    because its actor doubles and exits can switch mid-window.
     Attached props, additive rotations and walking tasks are not absolute
     actor placement commands.
     """
     allowed = {
         (501,4): {1, 2, 3, 68, 163},
-        (501,16): {1, 0x650002, 0x650003, 0x650044, 0x6400b0, 0x6500b0},
         (400,1): {1, 202, 210, 211, 0x10003},
     }
     for (group, event), cast in allowed.items():
@@ -618,7 +674,16 @@ def _terminal(rows, family):
             flags[LIQUOR_LOW],flags[LIQUOR_HIGH] = value&1,value>>1
         elif (op, mode) == (0x40, 1):
             dest, = w
+        elif (op, mode) == (0x40,0x81):
+            # The post-report sleep call reloads the room stored in register
+            # 73. Resolve the assignment instead of treating 73 as a map.
+            require(w==[73] and [a[2] for p,k,b,a in rows if p<pc and (k,b)==(0x14,0)
+                    and a[:2]==[0xf10,w[0]]]==[dest] and at[pc+8]==(3,0,[0x200002]),
+                    'Unresolved sleep return room')
         elif (op, mode) == (0x44, 0x33):
+            if at[pc-8]==(3,0,[0x200002]) and at.get(pc-16)==(0x40,0x81,[73]):
+                require(dest and point,'Reload without prior transfer')
+                continue
             require(at[pc-8][:2] == (0x1c,2), 'Transfer without point')
             point = at[pc-8][-1][0] >> 16
         elif (op, mode) == (0xc5, 0):
@@ -678,10 +743,124 @@ def _clock(disc):
     return f'RADIATA_FIELD_TIMER_V1 {flag} {days} {test[0xd4][1][2]//60} {test[0xe4][1][2]//60}'
 
 
+def _report_countdown(rows):
+    """Decode the report's assignment to a packed config-flag run."""
+    program = {pc:(op,f,w) for pc,op,f,w in rows}
+    flag = program[0x2a30][2][0] & 65535
+    op, mode, (control, packed, days) = program[0x2a38]
+    first, width = packed & 65535, (packed >> 16)+1
+    require(program[0x2a30]==(16,0,[65536|flag]) and (op,mode,control)==(20,0,0xf00)
+            and 0 < first < first+width < 8000 and width<=8 and 0<days<1<<width,
+            'Changed report timer assignment')
+    return flag, packed, first, width, days
+
+
+def castle_calendar(disc):
+    """Bind all three paths into the same event, including the rest interrupt.
+
+    Calendar ownership is global (resource 184), not an animation or a map
+    arrival delay. Do not infer the room summons from Earth Valley's task 5.
+    """
+    from extract_radiata_resources import character_resource_id
+    from native_actor_assets import character_component
+
+    def task(bank,slot):
+        return {pc:(o,f,w) for pc,o,f,_,w in commands(member(bank,slot))}
+
+    rows = _event(disc,501,24)[0]
+    flag, packed, first, width, days = _report_countdown(rows)
+    report = {pc:(op,f,w) for pc,op,f,w in rows}
+    owner, bank = report[0x2a84][2]
+    require(report[0x2a84]==(0xc0,1,[265,0x50002]) and report[0x2554]==(0x13,0x80,[]),
+            'Changed report scheduler')
+    day = task(disc.resource(184),0)
+    require(day[0x14]==(20,0,[0xf14,1000,24*60*60*60])
+            and day[0x24]==(2,0,[0x2000871,0x80000025,1000])
+            and day[0x34]==(20,0,[0x110,37,1000])
+            and day[0x2158]==(2,0,[0x1000004,packed,0])
+            and day[0x2168]==(20,0,[0xf02,packed,1]), 'Changed calendar day counter')
+    timer = character_component(disc.resource(character_resource_id(owner)),disc.resource(5),
+                                owner,7,bank&65535)
+    tasks = member(timer,2)
+    run = task(tasks,1)[0x44]
+    require(run==(4,2,[10]),'Changed room timer owner')
+    test = task(tasks,run[2][0])
+    pending, = test[0x18][2]
+    room = test[0x2b0][2][2]
+    family, = test[0x3b8][2]
+    event, = test[0x3c0][2]
+    fade = test[0x2e4][2][0]&65535
+    require(test[0xc]==test[0x24]==test[0x3e0]==(5,1,[flag,0])
+            and test[0x74]==(2,0,[0x1ffffe7,0x60000000|packed,0])
+            and test[0x2b0]==(2,0,[0x8c000044,9900,room])
+            and test[0x2e4]==(0x67,0,[0x130000|fade])
+            and test[0x3d4]==(16,0,[65536|pending])
+            and test[0x18]==test[0x464]==test[0x474]==(16,0,[pending])
+            and test[0x3b8]==test[0x568]==(6,0,[family])
+            and test[0x3c0]==test[0x570]==(4,1,[event]), 'Changed room summon dispatch')
+    # The clock mask 6 reads hours and minutes only. Both upper bounds
+    # are exclusive. Sleep jumps to 474 *before* the countdown test at 74.
+    start, end, night = (test[p][2][-1] for p in (0x88,0x98,0x50))
+    require(test[0x88]==(2,0,[0x84000006,0x40000006,start])
+            and test[0x98]==(2,0,[0x04000002,0x60000006,end])
+            and test[0x430]==(2,0,[0x84000008,0x40000006,start])
+            and test[0x440]==(2,0,[0x04000004,0x60000006,end])
+            and test[0x30]==test[0x3ec]==(2,0,[0x8100000c,0x1034c,2])
+            and test[0x40]==test[0x3fc]==(2,0,[0x84000008,0x40000006,0])
+            and test[0x50]==test[0x40c]==(2,0,[0x04000004,0x60000006,night])
+            and test[0x60]==(2,0,[(0x474-0x68)//4])
+            and test[0x41c]==(2,0,[(0x474-0x424)//4])
+            and all(v%3600==0 for v in (start,end,night)), 'Changed summon time windows')
+    rest = {pc:(o,f,w) for pc,o,f,w in _event(disc,800,5)[0]}
+    skip = rest[0xf88][2][1]
+    hour = (test[0x560][2][0]>>18)&31
+    require(rest[0x20]==(2,0,[0x20003e6,1000,10000])
+            and rest[0xf88]==(2,0,[0x81000059,skip,0])
+            and rest[0xf98]==(16,1,[0x2034c]) and rest[0xfa0]==(4,0x12,[1,owner])
+            and rest[0xfac]==(3,0,[1,0x42700000])
+            and test[0x3b0]==test[0x558]==rest[0x10bc]==(16,1,[844])
+            and test[0x560]==(0x12,0,[0xff800000|(hour<<18)]),'Changed sleep interrupt')
+    entry = {pc:(o,f,w) for pc,o,f,_,w in _rows(disc,room,0)}
+    guards = [entry[p][2][1] for p in (0xc,0x1c,0x54)]
+    require(guards==[220,1661,4414] and entry[0x8c]==(2,0,[0x81000009,pending,1])
+            and entry[0x9c]==test[0x3b8] and entry[0xa4]==test[0x18]
+            and entry[0xb4]==test[0x3c0], 'Changed room entry priority')
+    target = {pc:(o,f,w) for pc,o,f,w in _event(disc,family,event)[0]}
+    require(target[0x34]==(16,0,[flag]) and target[0x368]==(16,0,[pending]),
+            'Changed summon disarm')
+    return ' '.join(map(str,('RADIATA_ROOM_CALENDAR_V1',flag,pending,room,family,event,first,width,
+                            days,start//3600,end//3600,night//3600,hour,fade,skip,*guards)))
+
+
+def _report(disc):
+    """Join the approach and two script jumps, not the map prefetches."""
+    from iso_caravan import REPORT, messages, report_entry, report_reward, report_wake
+    entry=report_entry(disc)
+    require(not report_reward(disc) and report_wake(disc)[-1]==7, 'Unresolved overnight report')
+    guards=(248,PENDING+212,PENDING+213)
+    by_event={e:(r,m) for _,_,_,_,e,r,m in messages(disc) if e in REPORT}
+    for i,(area,event) in enumerate(zip((169,174,169),REPORT)):
+        rows,pages=by_event[event]
+        yield area,entry if i==0 else 0,guards[i],501,event,rows,pages
+
+
 def compile_story(disc):
-    from iso_mission_script import party_windows
+    from iso_mission_script import mission_commands, party_setup, party_windows
+    from iso_dialogue import events
+    # Property 72 is separate from party slots. This field chapter begins
+    # after 501/1; its two initial marker keys survive even when cleared.
+    first=unpack_asset(member(events(disc,disc.resource(5),501),1))
+    initial=mission_commands(member(first,0),1,501)
+    friends=[r['joined'] for r in party_setup(initial) if 'joined' in r]
+    markers=[r['operands'][0]&65535 for r in initial if r['opcode']==16 and
+             r['operands'] in ([0x100f1],[0x100f2])]
+    require(len(friends)==len(set(friends))==3 and markers==[241,242],'Changed companion introductions')
+    friend_row=' '.join(map(str,['RADIATA_FIELD_FRIENDS_V1',len(markers),*markers,len(friends),*friends]))
     rules = []
-    for area, contact, guard, family, event, rows, messages in _records(disc):
+    from iso_caravan import REPORT
+    from itertools import chain
+    resumes=[]
+    for area, contact, guard, family, event, rows, messages in chain(_records(disc),_report(disc)):
         dest, point, hour, flags, shifts, party, pose = _terminal(rows, family)
         notices=list(party_windows(rows))
         if notices:
@@ -696,8 +875,21 @@ def compile_story(disc):
             flags[PENDING] = 0
         if event == 4:
             require(party == [] and notices==[0x50000] and flags[272] and not flags[4538], 'Missing party/mine transition')
+            require(not any(op==20 and w[1]>>24==72 for _,op,_,w in rows),'Changed friend status on disband')
         cues = [cue for cue,key,_ in _requests(event, rows) if key in messages]
         require(cues and len(cues) == len(set(cues)), 'Unresolved quest cue sequence')
+        if family==501 and event in REPORT:
+            i=REPORT.index(event)
+            require((dest,point)==((174,1),(169,1),(163,1))[i],'Changed report landing')
+            flags[guard]=0
+            if i+1<len(REPORT):
+                flags[PENDING+212+i]=1
+            else:
+                require(party==[] and notices==[0x50000] and flags[4449], 'Missing disband before forced wake')
+                # Assignment 14.00 f00 writes a bit field, not one boolean.
+                _,_,first,width,days = _report_countdown(rows)
+                flags.update({first+bit:(days>>bit)&1 for bit in range(width)})
+                resumes.append(f'{cues[0]} {dest} 800 5')
         def rule(location, trigger, required):
             header = [location, trigger, required, event, dest, point, hour, len(cues), len(flags),
                       len(shifts), -1 if party is None else len(party), int(bool(pose)), len(notices)]
@@ -714,13 +906,16 @@ def compile_story(disc):
             rule(29, WAKE, 272)
     stages = []
     from iso_mine_events import battle_table, shot_table
+    from iso_caravan import cue_tests, sequence
+    caravan=list(sequence(disc))
     _, branches, jobs = _quest(disc)
-    for cue, poses in (*_stages(disc), *jobs):
+    for cue, poses in (*_stages(disc), *jobs, *((c,p) for c,p,*_ in caravan)):
         stages.append(' '.join(map(str,[cue,len(poses),*[v for actor, pose in sorted(poses.items())
                                                          for v in (actor,*pose)]])))
-    return ('\n'.join([f'RADIATA_EARTH_STORY_V2 {len(rules)}', *rules, *branches, _clock(disc),
+    return ('\n'.join([f'RADIATA_EARTH_STORY_V2 {len(rules)}', *rules, *branches, friend_row, _clock(disc),
                        f'RADIATA_FIELD_STAGE_V1 {len(stages)}', *stages, *battle_table(disc),
-                       *shot_table(disc)]) + '\n').encode()
+                       *shot_table(disc,[(c,*shot) for c,_,*shot in caravan]), *cue_tests(disc),
+                       f'RADIATA_FIELD_RESUMES_V1 {len(resumes)}',*resumes]) + '\n').encode()
 
 
 def compile_rest(disc):

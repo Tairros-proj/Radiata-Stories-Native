@@ -1,5 +1,8 @@
 #include "runtime/radiata_audio_synthesis.h"
 #include "runtime/radiata_movie_resource.h"
+#if __has_include("radiata_synthesis_kernel.cpp") && defined(_M_X64)
+#include "offline_csi.h"
+#endif
 #include <fstream>
 #include <iostream>
 #include <vector>

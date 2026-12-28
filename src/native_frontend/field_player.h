@@ -4,14 +4,17 @@
 #include "resident_challenges.h"
 #include "map_occlusion.h"
 #include "field_save.h"
+#include "field_transport.h"
 #include "earth_story.h"
 #include "field_talk.h"
 #include "field_kick.h"
 #include "field_doors.h"
 #include "animation.h"
+#include "faces.h"
 #include "gamepad.h"
 #include "asset_profiles.h"
 #include "gpu_scene.h"
+#include <functional>
 #include <memory>
 namespace radiata::frontend {
 struct FieldEvent {uint32_t file,script,requiredFlag=0;};
@@ -25,7 +28,7 @@ struct RoomFacing {
 };
 struct FieldInput {
     float x=0,down=0;
-    bool confirm=false,kick=false;
+    bool confirm=false,kick=false,skipScene=false;
     static FieldInput sample(uint32_t held,uint32_t pressed,const GamepadFrame& pad,bool dialogue=false);
 };
 // A second lens over the speaker's live skeleton. The returned GPU mask
@@ -46,10 +49,11 @@ class FieldPlayer {
     friend struct MissionProbe;
     friend class StoryScene;
 public:
-    FieldPlayer(const AssetProfiles&,const std::filesystem::path& config,scene::AnimationController&,uint32_t map,uint32_t point,FieldProgress progress={});
+    struct EventPlacement {scene::FieldEntry pose;bool sameMap;};
+    FieldPlayer(const AssetProfiles&,const std::filesystem::path& config,scene::AnimationController&,scene::FaceAnimator&,uint32_t map,uint32_t point,
+                FieldProgress progress={},std::optional<EventPlacement> placement={});
     void tick(uint64_t tick,FieldInput,std::span<const scene::Vec4> guests={});
     void restore(const FieldSave& save);
-    void placeFromEvent(const std::array<float,4>&);
     void snapshot(FieldSave& save)const;
     bool atFlag()const{return flag_!=nullptr;}
     bool saveOnly()const{return flag_&&flag_->motion.empty();}
@@ -95,9 +99,15 @@ public:
     const std::string& label()const{return area_->label;}
     const std::string& action()const{return action_;}
     uint64_t arrived()const{return arrived_;}
+    unsigned arrivalFade()const{return area_->arrivalFade;}
     bool staging()const{return holdingShot_||closingShot_;}
     bool stagedScene()const{return !earth_.stage(cue_).empty();}
-    uint32_t cue()const{return staging()?0:cue_;}
+    bool canSkipScene()const{
+        return cue_&&!encounter_&&!leaving()&&!waitingForDoorReply()&&earth_.skippable(cue_);
+    }
+    // The movement task can still own the controls after its message has
+    // closed. Do not publish the completed page as a new dialogue request.
+    uint32_t cue()const{return staging()||(recallClosed_&&transport_.warning(cue_))?0:cue_;}
     // Choice ownership outlives the last line but not the interaction.
     bool choosing()const{return earth_.choosing();}
     auto options()const{return earth_.options();}
@@ -112,13 +122,20 @@ public:
     std::string residentActor()const;
     void pageActor(uint32_t id,uint32_t variant,bool paired=false,bool allowPortrait=true);
     uint32_t visits()const{return visits_;}
-    bool leaving()const{return pending_.has_value()||event_.has_value();}
+    bool leaving()const{return pending_.has_value()||event_.has_value()||(nextField_&&!announcing());}
+    std::optional<scene::FieldExit> nextField()const{
+        return updated_>=transferAt_&&!announcing()?nextField_:std::nullopt;
+    }
+    void resumeWake();
     std::optional<FieldEvent> storyEvent()const{return updated_>=transferAt_?event_:std::nullopt;}
     bool openingDoor()const{return doors_.active();}
     bool waitingForDoorReply()const{return doors_.waitingForReply();}
     bool riding()const{return liftPhase_!=LiftPhase::Free;}
     bool climbing()const{return ladder_!=nullptr;}
-    unsigned exitFade()const{return openingDoor()?doors_.fadeTicks():12u;}
+    unsigned exitFade()const{
+        if(event_&&calendar_.armed&&event_->requiredFlag==calendar_.armed)return calendar_.fade;
+        return openingDoor()?doors_.fadeTicks():12u;
+    }
     uint32_t doorContact()const{return doors_.probe(area_->mesh,pose_);}
     auto takeDoorSound(){
         if(liftSound_.cue)return std::exchange(liftSound_,FieldDoors::Sound{});
@@ -126,6 +143,9 @@ public:
     }
     uint32_t music()const{return musicByMap_.contains(map())?musicByMap_.at(map()):music_;}
     FieldInput direction(float dx,float dz)const;
+    void supportDroppedProps(scene::Frame&)const;
+    void blendPropTransfers(scene::Frame&,double tick)const;
+    void applyCameraVibration(scene::Frame&,double tick)const;
     void applyFacing(scene::Frame&)const;
     float fieldNear(const scene::Frame&)const;
     float distance()const{return distance_;}
@@ -135,6 +155,9 @@ private:
         uint32_t flag=0;
     };
     void updateObstacles(uint64_t tick,bool force=false);
+    FieldTransport transport_;
+    unsigned recallBlocked_=0;
+    bool recallClosed_=false;
     struct Area {
         scene::FieldMesh mesh;
         size_t root,camera,target;
@@ -154,6 +177,8 @@ private:
         };
         std::vector<Selector> selectors;
         std::vector<Obstacle> obstacles;
+        uint32_t arrivalHold=15,arrivalFade=13;
+        bool scriptedArrival=false;
     };
     struct Resident {
         uint32_t map,model,cue;
@@ -167,6 +192,10 @@ private:
         std::vector<const FieldTalk::Duty*> duties;
     };
     scene::AnimationController& animation_;
+    scene::FaceAnimator& faces_;
+    std::function<void(size_t,scene::Vec3)> placedRoot_;
+    std::set<size_t> shotFaces_;
+    void releaseShotFaces();
     std::map<uint32_t,Area> areas_;
     std::map<uint32_t,uint32_t> musicByMap_;
     std::vector<Resident> residents_;
@@ -234,21 +263,46 @@ private:
     unsigned announcementAge_=0;
     uint32_t openingContact_=0;
     bool startFieldEvent(uint32_t contact);
-    void stageCue(uint64_t tick,uint32_t previous);
-    void finishCue(uint64_t tick);
+    void stageCue(uint64_t tick,uint32_t previous,const scene::FieldEntry* landing=nullptr);
+    void finishCue(uint64_t tick,const scene::FieldEntry* landing=nullptr);
+    void skipScene(uint64_t tick);
     void stageTick(uint64_t tick,bool textClosed=false);
     void stageAction(uint64_t tick,const EarthStory::StageAction&);
+    void stageCast(uint64_t tick,const std::vector<uint32_t>& permitted);
     std::optional<size_t> shotCamera_;
+    scene::CameraVibration vibration_;
+    bool shotAim_=false;
+    float authoredShotNear_=1;
     struct ShotFade {uint64_t tick;float first,last,duration;};
     std::map<size_t,ShotFade> shotFades_;
+    struct ShotDrop {uint64_t tick;float floor=0,duration=0;std::vector<size_t> nodes;};
+    std::map<size_t,ShotDrop> shotDrops_;
+    struct ShotTether {size_t lead;float radius,gain;bool pullOnly;};
+    std::map<size_t,ShotTether> shotTethers_;
+    std::set<size_t> shotGrounded_;
+    std::vector<EarthStory::StageAction::Surface> shotApron_;
+    void advanceShotMovement(uint64_t tick);
+    struct PropTransfer {
+        uint64_t tick;
+        scene::Matrix outgoing;
+        std::vector<size_t> nodes;
+        static constexpr unsigned duration=8;
+    };
+    std::map<size_t,PropTransfer> propTransfers_;
     std::set<size_t> shotProps_,shotWaits_;
+    std::set<size_t> shotMasked_;
+    std::optional<size_t> shotBackdrop_;
     std::vector<EarthStory::StageAudio> shotAudio_;
+    struct ScreenFade {float duration;bool out;};
+    std::optional<ScreenFade> shotScreen_;
     bool shotScore_=false;
     uint64_t shotStart_=0,shotClose_=0,shotPause_=UINT64_MAX;
     uint64_t shotPoll_=UINT64_MAX;
     size_t shotStep_=0;
     bool holdingShot_=false,closingShot_=false,shotPlayerMotion_=false;
-    enum SleepStage {Awake,Approach,LieDown,Fading,Waking,Rise,Leave} sleep_=Awake;
+    FieldCalendar calendar_;
+    bool calendarEvent(uint64_t tick,FieldCalendar::Source source);
+    enum SleepStage {Awake,Approach,LieDown,Fading,ForcedWake,Waking,Rise,Leave} sleep_=Awake;
     RestEvent restEvent_=NoEvent;
     bool walkTo(uint64_t tick,const scene::FieldEntry& target);
     void restTick(uint64_t tick);
@@ -278,10 +332,16 @@ private:
     unsigned rewardDelay_=0,rewardAge_=0;
     FieldDoors doors_;
     std::map<std::pair<uint32_t,uint32_t>,FieldEvent> events_;
-    struct RoadGate{uint32_t flag,selector,yes,no;};
+    struct RoadGate{
+        uint32_t flag,selector,yes,no;
+        std::map<uint32_t,bool> guards;
+    };
     std::map<std::pair<uint32_t,uint32_t>,RoadGate> gates_;
+    struct Landmark { unsigned map,model; size_t actor; scene::FieldEntry pose; };
+    std::vector<Landmark> landmarks_;
     uint32_t denial(uint32_t trigger)const;
     std::optional<FieldEvent> event_;
+    std::optional<scene::FieldExit> nextField_;
     std::optional<scene::FieldExit> opening_;
     bool shopping_=false,shopPortrait_=true;
     uint32_t shopExit_=0;
@@ -299,7 +359,7 @@ private:
     uint64_t transferAt_=0;
     bool doorArmed_=false;
     void loadSupports(const AssetProfiles&);
-    void enter(uint32_t map,uint32_t point,uint64_t tick);
+    void enter(uint32_t map,uint32_t point,uint64_t tick,std::optional<EventPlacement> placement={});
     scene::Vec3 railRoot_{};
     struct RailPose {scene::Vec3 eye{},aim{};float fov=0,nearPlane=0;};
     struct RailTransition {

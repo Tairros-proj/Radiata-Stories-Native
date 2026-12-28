@@ -235,7 +235,7 @@ def compile_program(program):
                'prepare_waypoints':(0,0,True),'start_waypoints':(0,0,True),'stop_waypoints':(0,0,True),'head_aim':(2,5,True),
                'aim_weights':(0,len(nums),True),
                'turn':(0,5,True),'attach':(1,0,True),'detach':(1,0,True),'select_model':(1,0,True),'unload_actor':(0,0,True),
-               'noop':(0,0,False),'host_query':(2,0,True),'stop_motion':(0,0,True),'tint':(0,4,True),'wait_motion':(0,0,True),'wait_turn':(0,0,True),'turn_to':(0,4,True),'read_flags':(3,0,False)}[op]
+               'noop':(0,0,False),'host_query':(2,0,True),'stop_motion':(0,0,True),'tint':(int(bool(ints)),4,True),'wait_motion':(0,0,True),'wait_turn':(0,0,True),'turn_to':(0,4,True),'read_flags':(3,0,False)}[op]
         require((len(ints),len(nums))==shape[:2] and (not shape[2] or bool(name)),'Invalid instruction shape')
         if op=='aim_weights':require(len(nums)<=7 and all(0<=f<=1 for f in nums),'Invalid aim weights')
         if op in ('branch_flags','set_flags'):require(ints[0]>=0 and 1<=ints[1]<=16 and ints[0]+ints[1]<=8192,'Invalid flag span')
@@ -247,7 +247,8 @@ def compile_program(program):
         if op in ('play','enable','enable_draws','release_clip'):require(all(i in (0,1) for i in ints),'Invalid boolean policy')
         if op=='play':require(nums[2]>=0,'Negative clip speed')
         if op=='opacity':require(0<=nums[0]<=1,'Invalid opacity')
-        if op=='tint':require(all(0<=f<=16 for f in nums),'Invalid material multiplier')
+        if op=='tint':require(all(0<=f<=16 for f in nums) and (not ints or 0<=ints[0]<=65535),
+                              'Invalid material multiplier or duration')
         if op=='camera_fov':require(0<nums[0]<math.pi,'Invalid camera lens')
         if op=='camera_parameter':
             require(0<=ints[0]<=5 and ints[1] in (0,1) and abs(nums[1])<=65535,'Invalid camera property')

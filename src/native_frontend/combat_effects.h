@@ -20,7 +20,10 @@ public:
     void advanceAttacks(const scene::AnimationController&,uint64_t tick);
     // Projectile travel and cast damage windows are simulated by the caller.
     // Only the visual instance and its own sound schedule live here.
-    uint64_t cast(unsigned actor,uint64_t tick,scene::Vec3 position,float yaw,bool tracked,unsigned owner=0);
+    uint64_t cast(unsigned actor,uint64_t tick,scene::Vec3 position,float yaw,bool tracked,unsigned owner=0,float roll=0);
+    // One motion at the current position of a socket, without inheriting
+    // its rotation. The effect's duration is independent of its owner's.
+    void onset(unsigned actor,uint64_t tick,size_t socket);
     uint64_t track(uint64_t id,uint64_t tick,scene::Vec3 position,float yaw,bool end=false,bool burst=true,
                    float releaseSpeed=0,float releaseLimit=0,bool followBurst=false);
     void layer(unsigned actor,unsigned clip,unsigned age,uint64_t tick,scene::Vec3 position,float yaw);

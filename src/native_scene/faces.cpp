@@ -1,4 +1,5 @@
 #include "faces.h"
+#include "dialogue_layout.h"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -10,7 +11,7 @@
 namespace radiata::scene {
 namespace {void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}}
 void EyeOffset::request(float x,float y,float speed){
-    require(std::isfinite(x)&&std::isfinite(y)&&std::isfinite(speed)&&x>=-100&&x<=100&&y>=-100&&y<=100&&speed>=0&&speed<=100,"Invalid native eye offset");
+    require(std::isfinite(x)&&std::isfinite(y)&&std::isfinite(speed)&&x>=-100&&x<=100&&y>=-100&&y<=100&&speed>=0&&speed<=65535,"Invalid native eye offset");
     target={x*.06f,y*.03f};
     if(speed==0){value=target;rate={};return;}
     const std::array<float,2> difference{target[0]-value[0],target[1]-value[1]};
@@ -92,7 +93,7 @@ void FaceAnimator::load(const std::filesystem::path& file){
 }
 void FaceAnimator::validate(const std::string& actor,uint32_t expression,uint32_t blink,uint32_t mouth)const{
     require(contains(actor)&&expression<=255&&(blink<=7||blink==255)&&
-        (mouth<=10||mouth==22||mouth==255),"Unconnected facial actor/control");
+        (mouth<=22||mouth==255),"Unconnected facial actor/control");
 }
 float FaceAnimator::randomInterval(Actor& a){
     // Same bounded LCG as the source; local seed makes native scene replay
@@ -105,6 +106,22 @@ void FaceAnimator::speech(const std::string& actor,bool trigger){
     // A source marker latches one pulse until the mouth's interval expires.
     // A quiet interval does not discard that pending pulse.
     if(trigger)actors_.at(resolved(actor)).speechTrigger=true;
+}
+void FaceAnimator::speechText(const std::string& actor,const DialogueLayout& page,size_t before,size_t now){
+    // CTalk 2f1350/2eb3d0: an unvoiced speaker gets one pulse when
+    // revealing letters, digits or local glyphs. Use decoded glyphs rather
+    // than UTF-8 bytes: the curly quote is punctuation (font slot 17).
+    if(now<=before)return;
+    const auto& glyphs=page.glyphs;
+    auto g=std::upper_bound(glyphs.begin(),glyphs.end(),before,
+        [](size_t i,const DialogueGlyph& glyph){return i<glyph.endByte;});
+    for(;g!=glyphs.end()&&g->endByte<=now;++g){
+        const auto c=g->code;
+        if((c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c==0x2014||c==0x266a){
+            speech(actor,true);
+            return;
+        }
+    }
 }
 void FaceAnimator::endSpeech(const std::string& actor){
     auto& a=actors_.at(resolved(actor));
@@ -145,16 +162,35 @@ void FaceAnimator::request(const std::string& key,uint32_t expression,uint32_t b
         a.blinkRate=rate==0?20:rate;
     }
     if(mouth!=255){
+        // US 2aeed0 dispatch (372750), shape sets at 32e118. Periodic
+        // selection and speech inhibition are independent of held shapes.
+        constexpr uint32_t masks[]={2,4,8,6,10,12,14};
+        auto inhibit=[&](bool value){
+            if(a.inhibitMouth==value)return;
+            a.inhibitMouth=value;a.speechTrigger=false;a.mouthTimer=0;
+        };
         if(mouth>=4&&mouth<=10){
-            // 2aefd0, table 32e118: choose continuously from available
-            // slots only, never invent a shape for an absent binding.
-            constexpr uint32_t masks[]={2,4,8,6,10,12,14};
             a.mouthMask=masks[mouth-4];a.continuousMouth=true;
+        }else if(mouth==11){
+            a.mouthMask=6;a.continuousMouth=false;
+        }else if(mouth==12||mouth==13){
+            // 502/2 switches Ridley to a posed expression, then restores
+            // speech. Only a change of gate clears the pending pulse.
+            inhibit(mouth==13);
+        }else if(mouth==14){
+            a.speechTrigger=true;
+        }else if(mouth>=15&&mouth<=21){
+            a.mouthMask=masks[mouth-15];
+        }else if(mouth>=1&&mouth<=3){
+            if(a.definition.bindings.contains(mouth))a.slots[mouth].request(-1,100,20,std::numeric_limits<float>::max());
         }else{
-            for(size_t i=1;i<=3;++i)if(a.slots[i].hold==std::numeric_limits<float>::max())a.slots[i].request(0,0,20,0);
-            if(mouth>=1&&mouth<=3&&a.definition.bindings.contains(mouth))a.slots[mouth].request(-1,100,20,std::numeric_limits<float>::max());
-            // 2af0f8: 22 resets periodic selection, not the actor's timing.
-            if(mouth==22){a.mouthMask=6;a.continuousMouth=false;}
+            // Release the hold, not the expression underneath it. 2aef40
+            // and 2af0f8 clear only the indefinite pause; the return leg
+            // still belongs to the channel that opened this shape.
+            for(size_t i=1;i<=3;++i)if(a.slots[i].hold==std::numeric_limits<float>::max())a.slots[i].hold=0;
+            // 2af0f8 resets selection and releases inhibition. The
+            // configured pulse interval and jitter survive this reset.
+            if(mouth==22){a.mouthMask=6;a.continuousMouth=false;inhibit(false);}
         }
     }
 }
@@ -168,7 +204,7 @@ void FaceAnimator::advance(Actor& a){
         for(auto [slot,value]:a.definition.presets[a.preset].weights)set(slot,value);
         a.blinkAmplitude=a.definition.presets[a.preset].blinkAmplitude;
     }
-    if((a.speechTrigger||a.continuousMouth)&&(a.definition.presets[a.preset].flags&32)){
+    if(!a.inhibitMouth&&(a.speechTrigger||a.continuousMouth)&&(a.definition.presets[a.preset].flags&32)){
         std::array<uint32_t,3> slots{};uint32_t count=0;
         for(uint32_t slot=1;slot<=3;++slot)if((a.mouthMask&(1u<<slot))&&a.definition.bindings.contains(slot))slots[count++]=slot;
         if(count&&--a.mouthTimer<=0){

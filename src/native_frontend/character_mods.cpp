@@ -111,7 +111,7 @@ void CharacterMods::submit(uint32_t map,const scene::Frame& field,const scene::P
         auto& p=poses.emplace_back();p.mesh=i;
         p.joints=scene::skinPalette(a.model.meshes.front(),frame);
         p.shadows=shadows.project(field,a.model.nodes.front().position);
-        for(auto& s:p.shadows)s.opacity*=.29f;
+        for(auto& s:p.shadows)s.applyFieldAmbient();
     }
     visible_=poses.size();
     renderer.guestPoses(std::move(poses));

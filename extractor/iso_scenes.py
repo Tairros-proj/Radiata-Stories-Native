@@ -5,7 +5,7 @@ from pathlib import Path
 from iso_source import Disc
 from extract_radiata_resources import character_resource_id
 from native_actor_assets import character_component, bind_clip
-from native_scene_assets import extract, compile_scene, bind_world_particles
+from native_scene_assets import extract_bytes, compile_scene, bind_world_particles
 from native_story_assets import compose_actor, native_story_camera, world_backface_culling_safe
 from native_environment_assets import bind_environment, compile_environment, event_film_gate, static_ambient
 from native_dynamics_assets import bind_dynamics, compile_dynamics
@@ -27,6 +27,21 @@ ROAD_ACTORS = {
 }
 ROAD_ACTORS.update({1020:(100,101,102,103),1022:(100,101,102),1072:(100,101,102),
                     1073:(100,101,102,103),1167:(100,101,102)})
+ROAD_ACTORS.update({1120:(100,101,102),1057:(100,101,102,103),1031:(100,101),1156:(100,101,102)})
+# Dova 13 exit 3 leads to 46, with its own task-99 instance numbers.
+for actor, extra in {1031:(102,103), 1120:(104,105,106,107), 1030:(103,),
+                     1047:(102,), 1009:(106,107), 1046:(101,)}.items():
+    ROAD_ACTORS[actor] = (*ROAD_ACTORS.get(actor, ()), *extra)
+# The Cuatour and Elf Region task-99 programs share some identities with
+# earlier roads. Bind the union once, keeping holes in the instance numbers.
+for actor, instances in {
+    1003:(100,101),1005:(100,),1015:(100,101,102,103,107,109),1019:(104,),
+    1023:(100,101,102,105,108,109),1036:range(102,108),1037:(102,),
+    1053:range(100,103),1106:range(100,107),1107:range(100,103),
+    1124:range(100,103),1125:(*range(100,113),116,120,124,128,132,136,140,142),
+    1159:(100,101),
+}.items():
+    ROAD_ACTORS[actor] = (*ROAD_ACTORS.get(actor, ()), *instances)
 ROAD_CAST = [(number | instance << 16, 1) for number, instances in ROAD_ACTORS.items()
              for instance in instances]
 # Schedule owners are separate from the map-local RCP population. Validate
@@ -39,7 +54,9 @@ ROAD_VENDORS = [(304,1)]
 EARTH_CAST = [(a,1) for a in (*range(163,177),263) if (a,1) not in ROAD_RESIDENTS]
 EARTH_SPEAKERS = [(202,1),(210,1),(211,1),(160,1)]
 # Event-only rigs, never speakers, residents or wandering field contacts.
-EARTH_PROPS = [(1083,39),(1083 | 1 << 16,39),(1149,1),(2236,1),(2212,1)]
+# Carried props are inactive between events. 501/4 loads model 2072:1
+# once and transfers that same instance between two right-hand sockets.
+EARTH_PROPS = [(1083,39),(1083 | 1 << 16,39),(1149,1),(2236,1),(2212,1),(2072,1)]
 EARTH_MAPS = (*range(21,41), *range(440,468))
 ROAD_TOOLS = [(3154,1), (3154 | 1 << 16,1), (3155,1), (3131,1), (3043 | 100 << 16,1),
               *((2014 | i << 16,1) for i in range(100,105)),
@@ -47,13 +64,17 @@ ROAD_TOOLS = [(3154,1), (3154 | 1 << 16,1), (3155,1), (3131,1), (3043 | 100 << 1
               *((2011 | i << 16,1) for i in range(100,104)),
               *((2012 | i << 16,1) for i in range(100,103))]
 ROAD_ROSTER = [(1,3),(2,1),(3,1),(68,1)]
-ROAD_SLOTS = {1008:4, 1009:3, 1019:4, 1020:4, 1037:4, 1042:3, 1046:1, 1057:2, 1136:2, 1156:4}
+# Include optional contact reinforcements: Dova's mixed groups roll a
+# third Bubu separately from the first two guaranteed fighters.
+ROAD_SLOTS = {1008:4, 1009:3, 1019:4, 1020:4, 1037:4, 1042:3, 1046:1, 1057:2, 1136:3, 1156:4}
 ROAD_SLOTS.update({1012:2,1020:5,1022:8,1072:4,1073:4,1167:4})
+ROAD_SLOTS.update({1003:5,1015:2,1021:1,1023:10,1053:4,1054:1,1159:4})
 ROAD_ENEMIES = [(a | (100+i)<<16, {1008:3,1012:7}.get(a,1))
                 for a,count in ROAD_SLOTS.items() for i in range(count)]
 # Event rosters have no field patrol. Keep task-99 coverage independent
 # from the cinematic setups validated by iso_mine_events.battles().
-EVENT_ENEMIES = [(1083 | (100+i)<<16,39) for i in range(2)] + [(160 | 100<<16,1),(1149 | 100<<16,1)]
+EVENT_ENEMIES = [(1083 | (100+i)<<16,39) for i in range(2)] + [
+    (actor | 100<<16,1) for actor in (160,1149,202,210,211)]
 
 # A resident duel swaps the *whole* battle scene. Do not burden each field
 # encounter with these rigs. iso_mission_visual checks these bindings against
@@ -94,16 +115,27 @@ GROUPS = {
                 {1,6553602,6553603,6553668}, 49),
     'Gate': ([49,20], [(1,3),(6553602,1),(6553603,1),(6553668,1),(6619312,1),(3,1)],
              {1,6553602,6553603,6553668,6619312,3}, 49),
-    'RoadBattle': ([9,494,57,15,16,18,12], [*ROAD_ROSTER,*ROAD_ENEMIES,*EVENT_ENEMIES,(3001,1),(3024,1),(3044,1)],
+    'Summons': ([163,386,182,819,60], [(1,3),(100,1),(2,3,1),(3,1)], {1,100,2,3}, 163),
+    'Helencia': ([60,315,314,55], [(1,3),(2,1),(3,1),(1064,1),(66600,1),
+                                 (93,3),(96,3),(2229,1)], {1,2,3,1064,66600,93,96,2229}, 60),
+    'ElfBorder': ([248], [(1,3),(2,1),(3,1),(8,1),(2211,1)], {1,2,3,8,2211}, 248),
+    'RoadBattle': ([9,494,57,15,16,18,12,58,69,255], [*ROAD_ROSTER,*ROAD_ENEMIES,*EVENT_ENEMIES,(3001,1),(3024,1),(3044,1)],
                    {a for a, _ in ROAD_ENEMIES+EVENT_ENEMIES}, 9),
     'Duel': ([19,388,9,494,16,18], [*ROAD_ROSTER,*DUEL_ENEMIES,*DUEL_PROPS,(3001,1),(3024,1),(3044,1)],
              {a for a, _ in DUEL_ENEMIES+DUEL_PROPS}, 388),
 }
 SUPPORT = ('models','shadows','faces','aim','dynamics','environment')
 FIELD_MAPS = tuple(area for area in GROUPS['Escort'][0] if area != 501)
-ROAD_MAPS = FIELD_MAPS + tuple(range(440,468))
-WALKABLE_MAPS = FIELD_MAPS + EARTH_MAPS
+RETURN_FIELDS = (13,546,160,173)
+REPORT_FIELDS = (144,146,140,142,149,156,162,184,169,174)
+SIDE_FIELDS = (46,)
+SUMMONS_FIELDS = (60,55,67,248,314,68,63)
+ROAD_MAPS = FIELD_MAPS + tuple(range(440,468)) + (13,) + SIDE_FIELDS + SUMMONS_FIELDS
+WALKABLE_MAPS = FIELD_MAPS + EARTH_MAPS + RETURN_FIELDS + SIDE_FIELDS + REPORT_FIELDS + SUMMONS_FIELDS
 GROUPS['Escort'][0].extend(EARTH_MAPS)
+GROUPS['Escort'][0].extend((*RETURN_FIELDS,41,*SIDE_FIELDS))
+GROUPS['Escort'][0].extend(REPORT_FIELDS)
+GROUPS['Escort'][0].extend(SUMMONS_FIELDS)
 GROUPS['Escort'][1].extend(EARTH_CAST)
 GROUPS['Escort'][2].update(actor for actor, _ in EARTH_CAST)
 GROUPS['Escort'][1].extend(EARTH_SPEAKERS)
@@ -112,8 +144,18 @@ GROUPS['Escort'][1].extend(EARTH_PROPS)
 GROUPS['Escort'][2].update(actor for actor, _ in EARTH_PROPS)
 GROUPS['Escort'][1].append((2126 | 102 << 16,1))
 GROUPS['Escort'][2].add(2126 | 102 << 16)
+LANDMARKS = [(2215 | 100 << 16,1)]
+RETURN_CAST = [(1017,1),(2083,1),(270,1),(271,1)]
+AMBUSH_PROPS = [(2055,1),(3044,1),(4100,1),(4020,1),(4020 | 1<<16,1)]
+RETURN_CAST.extend(AMBUSH_PROPS)
+REPORT_SPEAKERS = [(90,1),(1064 | 102<<16,1)]
+SUMMONS_SPEAKERS = [(8,1)]
+RETURN_CAST.extend([*REPORT_SPEAKERS,(4013 | 9<<16,1),*SUMMONS_SPEAKERS])
+GROUPS['Escort'][1].extend(LANDMARKS + RETURN_CAST)
+GROUPS['Escort'][2].update(actor for actor,_ in LANDMARKS + RETURN_CAST)
 MISSION = {'Departure': (500, (8, 10, 9)), 'Escort': (501, (1,)),
-           'Arrival': (501, (2,)), 'Gate': (501, (3,))}
+           'Arrival': (501, (2,)), 'Gate': (501, (3,)),
+           'Summons': (502, (1,2)), 'Helencia': (502, (3,4)), 'ElfBorder': (502, (5,))}
 
 
 FIELD = {'Config/field-kicks.txt', 'Config/field-163-occlusion.txt', 'Config/field-209-occlusion.txt'}
@@ -130,7 +172,7 @@ def recipes():
         yield f'Scenes/{group}/scene.rscene'
         for suffix in SUPPORT:
             yield f'Config/{group.lower()}-{suffix}.txt'
-    for bg in (*GROUPS['Trainee'][0], *WALKABLE_MAPS):
+    for bg in dict.fromkeys((*GROUPS['Trainee'][0], *WALKABLE_MAPS)):
         yield f'Config/field-{bg}-mesh.txt'
 
 
@@ -142,6 +184,28 @@ def model(disc,index,actor,variant):
 
 def inherited_models(disc, file, event):
     """Party members on the road are map residents prior to these EVDs."""
+    if file==502 and event in (1,3,5):
+        # The first idle precedes the bank load for the current leader.
+        # Followers and the two guard instances have explicit loads.
+        from iso_mission_script import mission_commands
+        from iso_dialogue import events
+        from native_scene_assets import require
+        packet=unpack_asset(member(events(disc,disc.resource(5),file),event))
+        rows=mission_commands(member(packet,0),event,file)
+        idle=next(r for r in rows if r['opcode']==0x23)
+        load=next(r for r in rows if r['opcode']==0x20)
+        require(idle['operands']==[9900,1,1] and idle['byte_offset']<load['byte_offset']
+                and load['operands'][:2]==[9900,33], 'Unexpected incoming leader')
+        return {1:load['operands'][2]&255}
+    if (file,event)==(501,22):
+        from iso_caravan import source,owner
+        from native_scene_assets import require
+        rows,_=source(disc,9)
+        require(rows[-2][1:]==(1,1,[22]),'Missing gate party transfer')
+        inherited={owner(w[0]):w[2]&255 for _,op,f,w in rows if (op,f)==(32,1)
+                   and w[1]&1 and owner(w[0]) in (1,2,3,68)}
+        require(inherited==dict(ROAD_ROSTER),'Changed arrival party')
+        return inherited
     if file != 501 or event not in (2, 3):
         return {}
     from field_event_reader import commands
@@ -161,9 +225,32 @@ def field_cast(disc):
     return {(actor, model) for _, actor, model, *_ in spawns(disc)}
 
 
-def geometry(temp,data,identity):
-    temp.write_bytes(data)
-    return extract(temp,asset_id=identity,geometry_only=True)
+def geometry(temp,data,identity,*,field_sides=False):
+    return extract_bytes(data,identity,geometry_only=True,field_sides=field_sides)
+
+
+def bind_field_instances(scene):
+    """Resolve FSS mesh references without changing the placement hierarchy.
+
+    An instance's resource cursor can point at the next, unrelated FPS.
+    The source node at +0x18 owns the mesh and skin, not its placement.
+    """
+    from native_scene_assets import require
+    nodes = scene['nodes']
+    for i, node in enumerate(nodes):
+        if node['source_flags'] >> 24 != 1:
+            continue
+        seen = {i}
+        owner = node
+        while source := owner['source_render_words'][2]:
+            require(0 < source < len(nodes) and source not in seen,
+                    f'Invalid map mesh source {i} -> {source}')
+            seen.add(source)
+            owner = nodes[source]
+            require(owner['source_flags'] >> 24 == 1, 'Map instance references a non-mesh')
+        if owner is not node:
+            require(owner['mesh'], 'Map instance source has no geometry')
+            node.update(mesh=owner['mesh'], mesh_source=owner['name'])
 
 
 def bind_field_detail(scene, data):
@@ -220,6 +307,7 @@ def split_uv_layers(scene, clip):
             first = group['first_index']
             layer['indices'] = indices[first:first+group['index_count']]
             layer['texture'] = group['texture']
+            if 'authored_sides' in group:layer['authored_sides']=group['authored_sides']
             layer['material'] = dict(mesh['material'], blend=group.get('blend',mesh['material']['blend']))
             layer.pop('submeshes')
         node = dict(owner, name=owner['source_name']+'-uv1@'+str(len(scene['nodes'])),
@@ -250,17 +338,39 @@ def append_cast(scene, disc, index, temp, name, cast, inactive):
             if (name in ('Training',*BATTLE_GROUPS) or name in MISSION) and any(n['kind']=='emitter' for n in base['nodes']):
                 base['emitters'], _ = bind_world_particles(data,base,token,allow_radial_sprites=True,
                     allow_point_sway=name=='Escort',actor_sprites=name in BATTLE_GROUPS or
-                    (name=='Escort' and (actor,variant) in EARTH_PROPS))
-            pos = len(nodes)
-            compose_actor(scene,base,identity,in_place=True)
-            nodes[pos]['parent'] = parent
-            models.append(f'"{key}" {variant} "{identity}"')
+                    (name=='Escort' and (actor,variant) in EARTH_PROPS+AMBUSH_PROPS))
+            # Resolve all local names before the owned geometry moves into
+            # the combined graph. Avoid copying vertex and morph arrays.
             dynamics += bind_dynamics(data,base,identity)
             if header[9]&128:
                 faces.append(bind_face(header,base,identity))
             if any(n.get('source_name',n['name'])=='LOOK' for n in base['nodes']):
                 aims.append(bind_aim(header,base,identity))
+            pos = len(nodes)
+            compose_actor(scene,base,identity,in_place=True,consume_actor=True)
+            nodes[pos]['parent'] = parent
+            models.append(f'"{key}" {variant} "{identity}"')
     return models, dynamics, faces, aims
+
+
+def complete_map_euler(base):
+    """Complete sparse map rotation tracks only when missing axes are known.
+
+    Example: both EVA_OR_mmin04/05 in field 315 have an animated X axis
+    and an identity FSS basis. Native Euler curves replace the whole basis.
+    Nonidentity binds still need a validated decomposition before export.
+    """
+    nodes={n['name']:n for n in base['nodes']}
+    for track in base['tracks']:
+        axes=[c['axis'] for c in track['channels'] if c['property']=='rotation']
+        if not axes or len(axes)>=3:
+            continue
+        if (nodes[track['node']]['rotation'] not in ([0,0,0,1],[0,0,0,-1]) or
+                len(set(axes))!=len(axes) or not set(axes)<={0,1,2}):
+            raise ValueError(f"Unresolved partial map rotation: {track['node']}")
+        for axis in sorted({0,1,2}-set(axes)):
+            track['channels'].append(dict(property='rotation',axis=axis,interpolation='step',
+                before='clamp',after='clamp',keys=[dict(time=0,value=[0],incoming=[0],outgoing=[0])]))
 
 
 def story(disc, index, temp, name):
@@ -288,7 +398,7 @@ def story(disc, index, temp, name):
                     clip[end:]==bytes.fromhex('0000000000000080000000000000803f')*(2 if bg in (12,16) else 1),
                     'Unexpected mine animation trailer')
             clip=clip[:end]
-        base = geometry(temp,data,token)
+        base = geometry(temp,data,token,field_sides=name in ('Trainee','Escort','Summons','Helencia','ElfBorder'))
         if name=='RoadBattle' and bg==12:
             # This stage's only animation is four independent world-clock
             # opacity curves. bind_environment owns all four, not bind_clip.
@@ -298,8 +408,9 @@ def story(disc, index, temp, name):
                     [c['source_type'] for c in t['channels']]==[0x4b] for t in tracks),
                     'Unexpected mine arena animation')
         else:
-            base=bind_clip(base,clip,allow_incomplete=True)
-        if name in ('Escort','Gate') and bg in WALKABLE_MAPS:
+            base=bind_clip(base,clip,allow_incomplete=True,in_place=True)
+        bind_field_instances(base)
+        if name in ('Escort','Gate','Summons','Helencia','ElfBorder') and bg in WALKABLE_MAPS:
             bind_field_detail(base,data)
         # Map 466 has a detached construction helper with NaN in both
         # the FSS bind and the FAS static translation. Quarantine only
@@ -315,7 +426,8 @@ def story(disc, index, temp, name):
             # Arena ambient lives on the FSS, not a day-clock animation.
             channels = static_ambient(base,key)
         else:
-            base, channels = bind_environment(base,clip,key)
+            base, channels = bind_environment(base,clip,key,in_place=True)
+        complete_map_euler(base)
         if name == 'Escort' and bg in WALKABLE_MAPS:
             from native_environment_assets import field_opacity
             channels.extend(field_opacity(base, key, unpack_asset(member(raw, 2))))
@@ -345,9 +457,9 @@ def story(disc, index, temp, name):
                             n['visible']=False
         if bg == lens:
             camera = 'BttlCam01' if name in ('Training', *BATTLE_GROUPS) else 'RailCam01'
-            template = next(n['camera'] for n in base['nodes'] if n.get('source_name',n['name'])==camera)
+            template = next(n['camera'].copy() for n in base['nodes'] if n.get('source_name',n['name'])==camera)
         pos = len(nodes)
-        compose_actor(scene,base,key,in_place=True)
+        compose_actor(scene,base,key,in_place=True,consume_actor=True)
         nodes[pos]['visible'] = name == 'Training' or (name in BATTLE_GROUPS and bg==lens)
 
     models, dynamics, faces, aims = append_cast(scene,disc,index,temp,name,cast,inactive)
@@ -404,6 +516,8 @@ def field_metadata(disc, index, scene, save):
 
 
 def generate(iso,output,scratch,wanted):
+    import iso_mission_visual
+    from iso_bindings import payload
     disc = Disc(iso)
     index = disc.resource(5)
     temp = scratch/'source.rmac'
@@ -450,7 +564,7 @@ def generate(iso,output,scratch,wanted):
                fx.PREFIX+'/embedded-fis-00003780':fx.PREFIX+'/stars'}
         for number,label in ((1,'Contact'),(3,'Knock'),(4,'Find')):
             save(f'Scenes/Trainee/Effects/{label}.rscene',compile_scene(fx.native_clip(base,data,bank,number,names)))
-    for bg in (*GROUPS['Trainee'][0], *WALKABLE_MAPS):
+    for bg in dict.fromkeys((*GROUPS['Trainee'][0], *WALKABLE_MAPS)):
         key = f'Config/field-{bg}-mesh.txt'
         if key in wanted:
             save(key,compile_mesh(disc.resource(bg+206),bg))
@@ -458,10 +572,15 @@ def generate(iso,output,scratch,wanted):
         key = f'Scenes/{group}/scene.rscene'
         prefix = 'Config/'+group.lower()+'-'
         needs_field = group == 'Trainee' and wanted & FIELD
-        if not needs_field and key not in wanted and not any(prefix+s+'.txt' in wanted for s in SUPPORT):
+        surfaces = prefix + 'scene-textures.txt'
+        needs_surfaces = group in iso_mission_visual.GROUPS and surfaces in wanted
+        if not needs_surfaces and not needs_field and key not in wanted and not any(prefix+s+'.txt' in wanted for s in SUPPORT):
             continue
         print('  Compiling',group,flush=True)
         scene,configs = story(disc,index,temp,group)
+        if needs_surfaces:
+            _, (kind, refs) = iso_mission_visual.scene_surfaces(scene, group)
+            save(surfaces, payload(dict(type=kind,refs=refs,crlf=False), {}))
         if needs_field:
             field_metadata(disc, index, scene, save)
         if key in wanted:

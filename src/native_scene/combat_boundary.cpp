@@ -1,4 +1,5 @@
 #include "combat_boundary.h"
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -19,6 +20,14 @@ Line line(const CombatTargetPosition& a,const CombatTargetPosition& b){
 }
 float side(const Line& l,const CombatTargetPosition& p){const float v=(l.x*p.x+l.z*p.z)+l.c;finite(v);return v;}
 float squared(float x,float z){const float v=x*x+z*z;finite(v);return v;}
+struct Planar {
+    double x,z;
+    Planar operator+(Planar v)const{return {x+v.x,z+v.z};}
+    Planar operator-(Planar v)const{return {x-v.x,z-v.z};}
+    Planar operator*(double scale)const{return {x*scale,z*scale};}
+    double dot(Planar v)const{return x*v.x+z*v.z;}
+};
+Planar planar(CombatTargetPosition p){return {p.x,p.z};}
 }
 CombatMapBoundary::CombatMapBoundary(std::vector<CombatBoundaryGroup> groups):groups_(std::move(groups)){validate();}
 CombatMapBoundary::CombatMapBoundary(const std::filesystem::path& path){
@@ -64,6 +73,74 @@ CombatBoundaryCrossings CombatMapBoundary::crossings(CombatTargetPosition self,C
             result.nearest=CombatBoundaryHit{hit,{a,b},weight,i,j};best=weight;
         }}
     return result;
+}
+CombatTargetPosition CombatMapBoundary::sweep(CombatTargetPosition from,CombatTargetPosition to,float radius)const{
+    point(from);point(to);require(std::isfinite(radius)&&radius>=0,"Invalid combat movement radius");
+    // The walk test pads the RTA radius by two. With no collision radius
+    // retain a point-sized wall guard, not a fabricated character volume.
+    constexpr double skin=0.001;
+    const double r=(radius>0?double(radius)+2:0)+skin;
+    auto p=planar(from),delta=planar(to)-p;
+    // Contact with one face can redirect the rest of an impulse into another
+    // face. Re-sweep each redirect; never spend leftover motion unchecked.
+    for(unsigned pass=0;pass<8;++pass){
+        const double speed2=delta.dot(delta);
+        double first=1,penetration=0;
+        Planar normal{},correction{};
+        for(const auto& group:groups_){
+            if(group.flags&0x8007)continue;
+            for(const auto& edge:group.edges){
+                const auto a=planar(add(edge[0],group.origin)),b=planar(add(edge[1],group.origin));
+                const auto ab=b-a,ap=p-a;
+                const double length=std::sqrt(ab.dot(ab));
+                if(length==0)continue;
+                const auto tangent=ab*(1/length);
+                const Planar left{-tangent.z,tangent.x};
+                const double along=ap.dot(tangent);
+                const auto offset=ap-tangent*std::clamp(along,0.,length);
+                const double d2=offset.dot(offset);
+                // Spawn/pose changes and the previous tick's float rounding
+                // can start us just inside the expanded segment.
+                if(d2<(r-skin*.5)*(r-skin*.5)){
+                    const double d=std::sqrt(d2);
+                    if(r-d>penetration){
+                        penetration=r-d;
+                        correction=d>1e-9?offset*(1/d):left;
+                    }
+                    continue;
+                }
+                if(penetration>0||speed2==0)continue;
+                const auto facing=ap.dot(left)<0?left*(-1):left;
+                const double approach=-delta.dot(facing);
+                if(approach>1e-10){
+                    const double t=std::max(0.,(ap.dot(facing)-r)/approach);
+                    const double proj=along+t*delta.dot(tangent);
+                    if(t<first&&proj>=0&&proj<=length){first=t;normal=facing;}
+                }
+                // Finite endpoints matter at convex corners and on glancing
+                // blows whose centre line never intersects the wall.
+                for(const auto center:{a,b}){
+                    const auto rel=p-center;
+                    const double toward=-rel.dot(delta);
+                    if(toward<=0)continue;
+                    const double c=std::max(0.,rel.dot(rel)-r*r);
+                    const double disc=toward*toward-speed2*c;
+                    if(disc<=0)continue;
+                    const double t=c/(toward+std::sqrt(disc));
+                    if(t<first){
+                        const auto n=rel+delta*t;
+                        first=t;normal=n*(1/std::sqrt(n.dot(n)));
+                    }
+                }
+            }
+        }
+        if(penetration>0){p=p+correction*penetration;continue;}
+        p=p+delta*first;
+        if(first==1)break;
+        delta=(delta-normal*delta.dot(normal))*(1-first);
+        if(delta.dot(delta)<1e-12)break;
+    }
+    CombatTargetPosition out{float(p.x),to.y,float(p.z)};point(out);return out;
 }
 bool combatMapContactStopsApproach(const CombatMapBoundary& boundary,CombatTargetPosition self,
     CombatTargetPosition target,bool contactFlag,float radius){

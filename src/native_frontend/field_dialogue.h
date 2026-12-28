@@ -14,6 +14,7 @@ public:
     FieldDialogue(const AssetProfiles&,FieldPlayer&,StoryPlayer&,SceneAudio&,const BitmapFont&,const gpu::TextureAssets&);
     void setMode(scene::DialogueMode);
     bool advance(uint64_t tick,bool confirm);
+    void cancel();
     void sync(uint64_t tick);
     void draw(std::vector<scene::CanvasSprite>&,bool right,float portraitInset)const;
     bool ready()const{return timeline_.promptAge().has_value();}

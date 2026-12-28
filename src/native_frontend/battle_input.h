@@ -13,6 +13,20 @@ struct BattleInputFrame {
     GamepadStick movement{},camera{};
     float leftTrigger=0,rightTrigger=0;
 };
+// Keep the retail double-tap separate from held guard and from attack
+// buffering. Count active simulation frames, never render or polling frames.
+struct BackstepInput {
+    static constexpr unsigned window=18;
+    unsigned left=0;
+    bool advance(const BattleInputFrame& input){
+        if(input.pressed&PadButton::Cross){
+            if(left){left=0;return true;}
+            left=window;
+        }
+        if(left)--left;
+        return false;
+    }
+};
 // As in the action controller, one press admits one approach or requests
 // one continuation of an existing strike. Holding is never a new command.
 enum class NormalAttackRequest { None, Approach, Continue };

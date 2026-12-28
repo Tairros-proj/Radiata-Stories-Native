@@ -64,6 +64,7 @@ public:
         letters_=art.find("letters");streak_=art.find("streak");check(letters_&&streak_);
         solid_=std::make_shared<const gpu::Texture>(gpu::Texture{gpu::Image{1,1,{0xffffffff}},1});
     }
+    void preload(SceneAudio& audio)const{audio.prepare(1,music_,0);}
     void begin(SceneAudio& audio){
         audio.stop(0,stop_);audio.prepare(1,music_,0);audio.start(1);audio.volume(1,volume_,fadeIn_);
     }

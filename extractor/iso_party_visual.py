@@ -9,7 +9,7 @@ from iso_scripts import node_bindings
 from iso_mission_visual import _victory_pose
 import iso_recruits
 import iso_field_geometry as geo
-from native_scene_assets import require, animation
+from native_scene_assets import require, has_root_motion
 from iso_textures import selector, _png, texture
 from radiata_archive import member, members, unpack_asset
 
@@ -36,9 +36,7 @@ def moves(src, actor, model, slot, root, *, identities=None):
             at, = struct.unpack_from('<I',data,12)
             require(data[at:at+4]==b'HFAS','Missing party motion controller')
             end = at+16+struct.unpack_from('<I',data,at+4)[0]
-            tracks = animation(data[:end], retain_unsupported=True)
-            motion = root if any(t['node']=='MoveBox' and any(c['property'] in
-                                ('position','rotation','quaternion') for c in t['channels']) for t in tracks) else ''
+            motion = root if has_root_motion(data[:end]) else ''
             for identity in identities or (actor,):
                 key = f'combat/{identity}/{group}/{slot}/{clip}'
                 owner = scene.actor_name(identity)

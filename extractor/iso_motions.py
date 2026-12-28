@@ -9,21 +9,18 @@ import re
 
 from extract_radiata_resources import character_resource_id
 from iso_source import Disc
-from native_actor_assets import bind_clip, character_component, event_bank
+from native_actor_assets import bind_clip, character_component, event_bank, _cyclic_slots
 from native_combat_locomotion_graphs import import_battle_locomotion, source_battle_tables
 from native_motion_graphs import compile_graph, import_profile, source_tables
 from native_motion_requests import transition_policies
-from native_scene_assets import bind_world_particles, compile_scene, extract, require
+from native_scene_assets import bind_world_particles, compile_scene, extract_bytes, require
 from native_uv_modifiers import bake_constant_uv_modifiers
 from radiata_archive import member, members, unpack_asset
 
 
 def geometry(data, scratch, identity):
-    """Feed the path-based FSS importer using only a private, reusable spool."""
-    scratch.mkdir(parents=True, exist_ok=True)
-    path = scratch / 'source.fps'
-    path.write_bytes(data)
-    return extract(path, asset_id=identity, geometry_only=True)
+    """Keep the named rig in memory; callers share the extractor interface."""
+    return extract_bytes(data,identity,geometry_only=True)
 
 
 def actor_scene(component, actor, variant, scratch, digits=5):
@@ -111,11 +108,12 @@ def _graph(bank, actor, model, code, tables, road=False, field_rcad=None):
     return compile_graph(import_battle_locomotion(clips, tables[1]))
 
 
-def _clip_bytes(clip, legacy, logical, initial):
+def _clip_bytes(clip, legacy, logical, initial, rig_cache=None):
     clip.update(meshes=[], emitters=[], motion_only=True)
     for node in clip['nodes']:
         node['mesh'] = ''
-    if logical.startswith(('Scenes/Opening/', 'Scenes/Precombat/', 'Scenes/Motions/', 'Combat/Motions/')):
+    source_scale=logical.startswith(('Scenes/Opening/', 'Scenes/Precombat/', 'Scenes/Motions/', 'Combat/Motions/'))
+    if source_scale:
         # The original importer kept the unused geometry scale on an
         # externally positioned structural root, not the transform scale.
         root = clip['nodes'][0]
@@ -139,16 +137,22 @@ def _clip_bytes(clip, legacy, logical, initial):
                 track['channels'] = [c for c in track['channels'] if c['property'] != 'particle_color']
         else:
             require(carry_tints(initial, clip) == 3, 'Missing save flag activation tints')
-    return compile_scene(clip)
+    shared=rig_cache.setdefault(source_scale,bytearray()) if rig_cache is not None else None
+    return compile_scene(clip,_motion_nodes=shared)
 
 
 def _actor(actor, model, requests, disc, descriptor, output, scratch, tables):
     number = actor & 65535
+    slots = None
+    # No cross-model cache, and never reuse nodes for effect-specific rigs
+    # whose geometry/UV/tints can be changed while binding individual clips.
+    rig_cache={} if 0<actor<4001 else None
     blob = disc.resource(character_resource_id(number))
     component = character_component(blob, descriptor, number, 0, model)
     if any(path.endswith('.rmotion') for group in requests.values() for path, _, _ in group):
         geometry_data = unpack_asset(member(component, 1))
-        base = actor_scene(component, actor, model, scratch)
+        token = f'actor-{actor:05d}-model-{model:02d}/member-0001/decoded-0000'
+        base = extract_bytes(geometry_data,token,geometry_only=True,motion_rig=actor<4001)
         # Inspect the live geometry once, before pruning vertex streams.
         # This must agree with the RoadBattle rig for every clip of the actor.
         combat_binding = None
@@ -157,7 +161,6 @@ def _actor(actor, model, requests, disc, descriptor, output, scratch, tables):
                                                   actor_sprites=True)
         if actor < 4001:
             # Only morph identities, not geometry, are needed by the binder.
-            # It deep-copies the rig for each clip, including any mesh buffers.
             base['meshes'] = [dict(id=m['id'], morphs=[dict(source_id=x['source_id'], node=x['node'])
                                for x in m.get('morphs', [])]) for m in base['meshes']]
     for code, paths in requests.items():
@@ -178,9 +181,14 @@ def _actor(actor, model, requests, disc, descriptor, output, scratch, tables):
                 else:
                     cyclic = logical.startswith(('Scenes/Postcombat/', 'Scenes/Trainee/', 'Scenes/Meeting/', 'Scenes/Training/',
                                                  'Scenes/Departure/', 'Scenes/Escort/', 'Scenes/Arrival/', 'Scenes/Gate/',
-                                                 'Combat/Motions/'))
+                                                 'Scenes/Summons/', 'Scenes/Helencia/', 'Scenes/ElfBorder/', 'Combat/Motions/'))
                     data = unpack_asset(member(bank, 2*index))
+                    # This _actor invocation has exactly one immutable rig.
+                    # Validate/index it once; never share controller cursors.
+                    if cyclic and slots is None:
+                        slots = _cyclic_slots(base,geometry_data)
                     clip = bind_clip(base, data, allow_incomplete=True, source_model=geometry_data if cyclic else None,
+                                     _motion_only=True, _pack_rotations=True, _rig_slots=slots if cyclic else None,
                                      stepped_emission=(actor,model,code,index)==(2236,1,0x1401,5))
                     if logical.startswith('Combat/Effects/'):
                         from export_native_combat_effect_visuals import disconnect_unadmitted_emitters
@@ -196,7 +204,7 @@ def _actor(actor, model, requests, disc, descriptor, output, scratch, tables):
                         rejected = disconnect_unadmitted_emitters(clip, {e['node'] for e in particles})
                         require({e['node'] for e in rejected} <= {g['node'] for g in gaps},
                                 'Unresolved combat motion emitter')
-                result = _clip_bytes(clip, legacy, logical, initial)
+                result = _clip_bytes(clip, legacy, logical, initial, rig_cache)
             _emit(output, logical, result)
 
 
@@ -217,13 +225,16 @@ def _paths(disc, descriptor, output, wanted, file=500):
     from native_waypoints import collision_command, compile_path, decode_path, model_collision_policy
     import struct
 
-    group = unpack_asset(member(disc.resource(186), file, member(descriptor, 0)))
+    # Read the selected event bank, not the entire archive, especially
+    # when seeking directly in a CHD during the first playable scenes.
+    from iso_dialogue import events
+    group = events(disc, descriptor, file)
     rcad = {}
     for event in sorted({key[0] for key in wanted.values()}):
         script = member(unpack_asset(member(group, event)), 0)
         require(script[:4] == b'EVD\x01', 'Wrong movement script type')
         normal = None
-        if file in (400,501) or event in (8, 9, 10):
+        if file in (400,501,502) or event in (8, 9, 10):
             from iso_mission_script import mission_commands
             normal = {r['byte_offset'] for r in mission_commands(script,event,file)}
         elif event == 7:
@@ -234,7 +245,7 @@ def _paths(disc, descriptor, output, wanted, file=500):
         # Read only opcodes relevant to this actor's grounded / airborne
         # policy and move points. Keep separate offsets for linked events.
         collision = {}
-        if file == 501:
+        if file in (501,502):
             import iso_scenes
             for actor, variant in iso_scenes.inherited_models(disc, file, event).items():
                 component = iso_scenes.model(disc, descriptor, actor, variant)
@@ -299,8 +310,16 @@ def field_reactions(disc, scratch, escort=False):
                 continue
         base = geometry(unpack_asset(member(raw, 3)), scratch, identity)
         bindings = {n['source_name']:f'Map/{area}/'+n['name'] for n in base['nodes']}
-        targets = {name for e in map_events(raw, area, bindings, str)
-                   for name, _, _ in e['opening'] + e['closing']}
+        events = list(map_events(raw, area, bindings, str))
+        targets = {name for e in events for name, _, _ in e['opening'] + e['closing']}
+        subtrees = {e['opening'][0][0] for e in events if 'resume' in e}
+        if subtrees:
+            marked=set()
+            for i,n in enumerate(base['nodes']):
+                target=f'Map/{area}/'+n['name']
+                if target in subtrees or (n['parent'] in marked and n['source_flags']>>24 in (1,9)):
+                    marked.add(i)
+                    targets.add(target)
         if not targets:
             continue
         fas = unpack_asset(member(raw, 4))

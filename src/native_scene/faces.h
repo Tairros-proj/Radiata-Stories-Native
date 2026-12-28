@@ -6,6 +6,7 @@
 #include <functional>
 
 namespace radiata::scene {
+struct DialogueLayout;
 // Native scalar envelopes shared by facial presets, blinks and speech. Units
 // are authored weight/tick; a rate of 20 reaches 100 in FIVE ticks, not 20.
 struct FaceEnvelope {
@@ -45,6 +46,7 @@ public:
     // 255 retains the previous value. Motion and dialogue use the same slots.
     void mouthTiming(const std::string& actor,uint32_t minimum,uint32_t spread);
     void speech(const std::string& actor,bool trigger);
+    void speechText(const std::string& actor,const DialogueLayout& page,size_t before,size_t now);
     // Discard a pending pulse at an utterance boundary. Already animated
     // lips finish their envelope; explicit held shapes belong to request().
     void endSpeech(const std::string& actor);
@@ -61,7 +63,7 @@ private:
         uint32_t preset=0,pending=255,blinkSlot=5,random=1;
         bool inhibitBlink=false,holdBlink=false;
         float blinkTimer=0,blinkRate=20,blinkAmplitude=100;
-        bool speechTrigger=false,continuousMouth=false;
+        bool speechTrigger=false,continuousMouth=false,inhibitMouth=false;
         uint32_t mouthMask=6; // bit n selects authored slot n
         float mouthTimer=0;
         uint32_t mouthMinimum=9,mouthSpread=5;

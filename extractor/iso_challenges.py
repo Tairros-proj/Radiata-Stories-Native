@@ -131,6 +131,8 @@ def _behavior(kick, after):
                             (0x14, 0, [0xf10, 72, 0xffffffff])] and code[3] in
                             ((2, 0, [0x7a]), (2, 0, [0x78])), 'Changed duty exception')
     require((5, 7, [0x110000, 0]) in code, 'Unknown empty duty guard')
+    require((0x14, 0, [0xf27, 0x1d000000, 1]) in code,
+            'Changed meeting flag for challenge task')
     wait = (3, 0, [4])
     start = (4, 0x82, [300])
     pages = [w[0] for op, mode, w in code if (op, mode) == (0x89, 0xc2)]

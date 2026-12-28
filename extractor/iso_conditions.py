@@ -1,4 +1,4 @@
-"""US condition defenses and equipment procs for every field combat actor."""
+"""US defenses, equipment procs and personal skill ranks for field combat actors."""
 import struct
 from iso_battle import Battle
 from radiata_archive import member, unpack_asset
@@ -30,6 +30,19 @@ def element_slots(code, base):
     return result
 
 
+def personal_skill(personal, actor, skills):
+    # Resource 18 stores a one-based skill, starting tier and two counters.
+    # The associated program can be shared by different skills, and some
+    # parameters are float bit patterns. Keep the ID and all five raw words.
+    ident, tier, fights, formations = struct.unpack_from('<4B', personal, actor*572+0x58)
+    if not ident:
+        return 0, 0, (0,)*9
+    if ident > len(skills)//24 or not 1 <= tier <= 5:
+        raise ValueError(f'Invalid personal skill {ident}:{tier} for actor {actor}')
+    effect, *ranks = struct.unpack_from('<6I', skills, (ident-1)*24)
+    return effect & 4095, ranks[tier-1], (ident, tier, *ranks, fights, formations)
+
+
 def table(src):
     code = unpack_asset(src.read(2))
     base, = struct.unpack_from('<I', code, 8)
@@ -52,10 +65,13 @@ def table(src):
     actors.update(a for a, _ in roster(src))
     personal, monsters, items = (unpack_asset(src.read(i)) for i in (18, 19, 23))
     skills = unpack_asset(member(src.external(206,25,5),2))
+    if len(skills) != 50*24:
+        raise ValueError('Unexpected personal skill table layout')
     elements = element_slots(code,base)
     lines = []
     for actor in sorted(actors):
         effect = power = skill = chance = element = reduction = program = parameter = 0
+        progression = (0,)*9
         armor = []
         if actor >= 1000:
             row = _monster(monsters, actor, variants.get(actor,0))
@@ -67,23 +83,18 @@ def table(src):
                         effect,power = struct.unpack_from('<HI',items,item*28+6)
                     else:
                         armor.append(struct.unpack_from('<I',items,item*28+24)[0])
-            ident, tier = personal[actor*572+88:actor*572+90]
-            if ident and tier:
-                offset = (ident-1)*24
-                program = struct.unpack_from('<I',skills,offset)[0] & 4095
-                if not 1 <= tier <= 5:
-                    raise ValueError('Unknown skill rank')
-                parameter, = struct.unpack_from('<I',skills,offset+tier*4)
-                if 0x62 <= program <= 0x6b:
-                    skill, chance = program-0x61, parameter
-                if program in elements:
-                    element = elements[program]
-                    reduction = parameter
-                    if not 0 < reduction <= 100:
-                        raise ValueError('Unknown elemental defense rank')
+            program, parameter, progression = personal_skill(personal, actor, skills)
+            if 0x62 <= program <= 0x6b:
+                skill, chance = program-0x61, parameter
+            if program in elements:
+                element = elements[program]
+                reduction = parameter
+                if not 0 < reduction <= 100:
+                    raise ValueError('Unknown elemental defense rank')
         rates = [max(((0,25,50,100)[bits>>(i*2)&3] for bits in armor),default=0) for i in range(10)]
-        lines.append(' '.join(map(str,(actor,effect,power,skill,chance,*rates,element,reduction,program,parameter))))
-    return ('\n'.join([f'RADIATA_CONDITIONS_V3 {len(lines)}',' '.join(map(str,timers)),*lines])+'\n').encode('ascii')
+        lines.append(' '.join(map(str,(actor,effect,power,skill,chance,*rates,element,reduction,
+                                       program,parameter,*progression))))
+    return ('\n'.join([f'RADIATA_CONDITIONS_V4 {len(lines)}',' '.join(map(str,timers)),*lines])+'\n').encode('ascii')
 
 
 def generate(iso,output,scratch,wanted):

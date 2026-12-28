@@ -3,7 +3,9 @@
 #include "field_mesh.h"
 #include <algorithm>
 #include <array>
+#include <istream>
 #include <set>
+#include <string>
 
 namespace radiata::frontend {
 struct FieldProgress {
@@ -34,6 +36,13 @@ struct FieldProgress {
     // already have the escort-start flags written by 501/1, including
     // their cleared values after arrival. No save schema change needed.
     static constexpr uint32_t clockKey=0x54000000u;
+    // Resource 184 task 0 remembers the most recently observed date.
+    // Distinct from EarthStory's startDay (the day an inn quest began).
+    static constexpr uint32_t calendarDay=0x55030000u;
+    bool storyBit(uint32_t bit)const{
+        const auto it=counters.find(storyKey(bit));
+        return it!=counters.end()&&it->second!=0;
+    }
     void setClockRunning(bool running){counters[clockKey]=running;}
     bool clockRunning()const{
         // 277690/2776dc test the event and transfer flags independently
@@ -62,6 +71,76 @@ struct FieldProgress {
             if(++clock[i]<modulus[i])break;
             clock[i]=0;
         }
+    }
+};
+// The room task, scheduler and sleep script all enter the same event.
+// Only the rules live here. The journal is the sole owner of the latches.
+struct FieldCalendar {
+    enum class Source {Control,Arrival,Sleep};
+    uint32_t armed=0,pending=0,room=0,file=0,script=0,first=0,width=0,days=0;
+    uint32_t begin=0,end=0,sleepEnd=0,hour=0,fade=0,noSleep=0;
+    std::array<uint32_t,3> earlier{};
+    bool read(std::istream& in){
+        std::string tag;
+        if(!(in>>tag>>armed>>pending>>room>>file>>script>>first>>width>>days
+               >>begin>>end>>sleepEnd>>hour>>fade>>noSleep>>earlier[0]>>earlier[1]>>earlier[2])
+           ||tag!="RADIATA_ROOM_CALENDAR_V1")return false;
+        for(auto bit:{armed,pending,first,noSleep,earlier[0],earlier[1],earlier[2]})
+            if(!bit||bit>=8000)return false;
+        return armed!=pending&&room&&room<1000&&file&&file<=65535&&script&&script<=65535&&
+               width&&width<=8&&first+width<=8000&&days&&days<(1u<<width)&&
+               begin<end&&end<=sleepEnd&&sleepEnd<=1440&&hour<24&&fade&&fade<=600&&!(in>>tag);
+    }
+    uint32_t remaining(const FieldProgress& state)const{
+        uint32_t n=0;
+        for(uint32_t i=0;i<width;++i)if(state.storyBit(first+i))n|=1u<<i;
+        return n;
+    }
+    void write(FieldProgress& state,uint32_t n)const{
+        for(uint32_t i=0;i<width;++i)state.counters[FieldProgress::storyKey(first+i)]=(n>>i)&1;
+    }
+    void observe(FieldProgress& state)const{
+        if(!armed||!state.storyBit(armed))return;
+        const auto day=uint32_t(state.clock[0]);
+        auto [stamp,added]=state.counters.try_emplace(FieldProgress::calendarDay,day);
+        if(added){
+            // Legacy room saves contain the armed bit but no countdown.
+            // Assume the usual one overnight change; preserve explicit zero
+            // and any original bit write, including a pending room return.
+            for(uint32_t i=0;i<width;++i)
+                if(state.counters.contains(FieldProgress::storyKey(first+i)))return;
+            write(state,state.storyBit(pending)?0:days-1);
+        }else if(stamp->second!=day){
+            stamp->second=day;
+            if(auto n=remaining(state))write(state,n-1);
+        }
+    }
+    bool dispatch(FieldProgress& state,uint32_t map,Source source)const{
+        if(!armed||!state.storyBit(armed))return false;
+        const auto minute=uint32_t(state.clock[1]*60+state.clock[2]);
+        if(source==Source::Sleep){
+            // 800/5 f98..fac invokes actor 265 before advancing the date.
+            // Task 10 jumps to 474 *before* testing the countdown at 74.
+            if(map!=room||state.storyBit(noSleep)||minute>=sleepEnd)return false;
+            state.clock={state.clock[0],int(hour),0,0,0};
+        }else{
+            if(minute<begin||minute>=end||remaining(state)){
+                if(state.storyBit(pending))state.counters[FieldProgress::storyKey(pending)]=0;
+                return false;
+            }
+            if(state.storyBit(0)||state.storyBit(99))return false;
+            if(map!=room){
+                if(source==Source::Control&&!state.storyBit(pending))
+                    state.counters[FieldProgress::storyKey(pending)]=1;
+                return false;
+            }
+            if(source==Source::Arrival&&!state.storyBit(pending))return false;
+            for(auto bit:earlier)if(state.storyBit(bit))return false;
+        }
+        // The handoff commits the trigger exactly once. 502/1 clears both
+        // controls, and the scheduled entry consumes the two-bit rest state.
+        for(auto bit:{armed,pending,844u,845u})state.counters[FieldProgress::storyKey(bit)]=0;
+        return true;
     }
 };
 struct FieldSave {

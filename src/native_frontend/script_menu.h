@@ -2,12 +2,17 @@
 #include "menu_input.h"
 #include "script.h"
 
+namespace radiata::gpu {class TextureAssets;}
 namespace radiata::frontend {
+class BitmapFont;
+// Enable the title task's optional third slot, populated from the menu font.
+void addSettingsCaption(scene::Scene&,const BitmapFont&,gpu::TextureAssets&);
 // Binding data connects semantic menu items to an existing native script.
 // Selection, animation, sound and confirmation remain owned by that script.
 class ScriptMenu {
 public:
     ScriptMenu(const scene::Scene& scene,const std::filesystem::path& binding);
+    void bindSettingsCaption();
     MenuPointer pointer;
     bool refresh(const scene::SceneScript& script,float tick,size_t camera);
     bool active()const{return active_;}

@@ -138,7 +138,30 @@ def resolve_identical_static_uv_assignments(nodes, tracks):
     return result,evidence
 
 
-def source_cyclic_bindings(scene, model_data, tracks):
+def _cyclic_slots(scene,model_data):
+    """Validate one immutable source rig and index its physical FSS slots."""
+    native.require(scene.get('source_sha256',{}).get('rmac')==hashlib.sha256(model_data).hexdigest(),
+                   'Cyclic actor lookup source model identity mismatch')
+    graphs=[(at,end) for at,kind,end in native.records(model_data) if kind==b'FSS\0']
+    native.require(len(graphs)==1,'Cyclic actor lookup requires one source hierarchy')
+    offsets,_=native.scene_graph_layout(model_data,*graphs[0])
+    model_nodes=scene['nodes']
+    native.require(len(offsets)==len(model_nodes),'Cyclic actor lookup model node count mismatch')
+    slots=collections.defaultdict(list)
+    for index,(offset,node) in enumerate(zip(offsets,model_nodes)):
+        header=native.unpack(model_data,offset+2,'H')[0]
+        name=model_data[offset+header:offset+header+16].split(b'\0')[0]
+        native.require(node.get('source_node_offset')==offset and
+            node.get('source_name',node['name'])==name.decode('shift_jis') and
+            node.get('source_flags')==native.u32(model_data,offset+12),
+            'Cyclic actor lookup model order/name mismatch')
+        slots[name,native.u32(model_data,offset+0x84)].append(index)
+    native.require(len({n['name'] for n in model_nodes})==len(model_nodes),
+                   'Cyclic actor lookup requires unique native node names')
+    return slots
+
+
+def source_cyclic_bindings(scene, model_data, tracks, *, _slots=None):
     """Resolve HFAS names using the source hierarchy's cached circular search.
 
     23a6f8..23a728 creates slots in physical FSS order. 239820 compares the
@@ -152,24 +175,8 @@ def source_cyclic_bindings(scene, model_data, tracks):
     order and stored hashes. Edited/composed native rigs and legacy/header-only
     motion fixtures must not infer source order from their display names.
     """
-    native.require(scene.get('source_sha256',{}).get('rmac')==hashlib.sha256(model_data).hexdigest(),
-                   'Cyclic actor lookup source model identity mismatch')
-    graphs=[(at,end) for at,kind,end in native.records(model_data) if kind==b'FSS\0']
-    native.require(len(graphs)==1,'Cyclic actor lookup requires one source hierarchy')
-    offsets,_=native.scene_graph_layout(model_data,*graphs[0])
     model_nodes=scene['nodes']
-    native.require(len(offsets)==len(model_nodes),'Cyclic actor lookup model node count mismatch')
-    names=[];hashes=[]
-    for offset,node in zip(offsets,model_nodes):
-        header=native.unpack(model_data,offset+2,'H')[0]
-        name=model_data[offset+header:offset+header+16].split(b'\0')[0]
-        native.require(node.get('source_node_offset')==offset and
-            node.get('source_name',node['name'])==name.decode('shift_jis') and
-            node.get('source_flags')==native.u32(model_data,offset+12),
-            'Cyclic actor lookup model order/name mismatch')
-        names.append(name);hashes.append(native.u32(model_data,offset+0x84))
-    native.require(len({n['name'] for n in model_nodes})==len(model_nodes),
-                   'Cyclic actor lookup requires unique native node names')
+    slots=_cyclic_slots(scene,model_data) if _slots is None else _slots
     native.require(all(type(t.get('source_controller_index')) is int and t['source_controller_index']==i and type(t.get('source_track_offset')) is int
         and t['source_track_offset']>=16 for i,t in enumerate(tracks)),
         'Cyclic actor lookup requires validated HFAS track order')
@@ -186,27 +193,36 @@ def source_cyclic_bindings(scene, model_data, tracks):
         native.require(type(hash_value) is int and 0<=hash_value<=0xffffffff,
                        'Cyclic actor lookup requires source name hash')
         if hash_value==0:hash_value=sum(b if b<128 else b-256 for b in raw)&0xffffffff
-        matches=[i for i,(name,value) in enumerate(zip(names,hashes)) if name==raw and value==hash_value]
+        matches=slots.get((raw,hash_value),())
         before=cursor
         if not matches or (cursor is None and len(matches)>1):
             targets.append(None)
         else:
-            cursor=matches[0] if cursor is None else min(matches,key=lambda i:(i-cursor)%len(names))
+            cursor=matches[0] if len(matches)==1 else min(matches,key=lambda i:(i-cursor)%len(model_nodes))
             targets.append(model_nodes[cursor]['name'])
         if len(matches)>1:
             evidence.append(dict(resolution='source cached cyclic name lookup' if targets[-1] else 'unresolved initial lookup cursor',
                 source_controller_index=track['source_controller_index'],source_track_offset=track['source_track_offset'],
-                source_name=track['node'],source_hash=hash_value,source_node_indices=matches,
+                source_name=track['node'],source_hash=hash_value,source_node_indices=list(matches),
                 cursor_before=before,source_node_index=cursor if targets[-1] else None,
                 node=targets[-1]))
     return targets,evidence
 
 
 def bind_clip(scene, data, *, allow_incomplete=False, source_model=None, stepped_emission=False, linear_emission=False,
-              repeated_rotations=False):
-    scene=copy.deepcopy(scene)
+              repeated_rotations=False, _motion_only=False, in_place=False, _rig_slots=None, _pack_rotations=False):
+    native.require(not _pack_rotations or _motion_only,'Packed keys are only for direct motion export')
+    if _motion_only:
+        # ISO motion serialization only replaces top-level node fields, hashes
+        # and audit entries. Rig streams and nested node values are read-only.
+        # General scene callers still own a fully independent editable copy.
+        scene=dict(scene,nodes=[n.copy() for n in scene['nodes']],
+                   source_sha256=scene['source_sha256'].copy(),unresolved=scene['unresolved'].copy())
+    elif not in_place:
+        scene=copy.deepcopy(scene)
     names=collections.defaultdict(list)
-    for node in scene['nodes']:names[node.get('source_name',node['name'])].append(node['name'])
+    if source_model is None:
+        for node in scene['nodes']:names[node.get('source_name',node['name'])].append(node['name'])
     meshes={m['id']:m for m in scene.get('meshes',[])}
     nodes={n['name']:n for n in scene['nodes']}
     # Some event clips append unlinked auxiliary data after HFAS. Keep this
@@ -229,11 +245,12 @@ def bind_clip(scene, data, *, allow_incomplete=False, source_model=None, stepped
                                  sha256=hashlib.sha256(data[end:]).hexdigest(),source_payload=data[end:].hex()))
                 prefix=data[:end]
     tracks=controller_tracks(prefix,native.animation(prefix,retain_unsupported=True,stepped_emission=stepped_emission,
-                                                   linear_emission=linear_emission,repeated_rotations=repeated_rotations))
+                                                   linear_emission=linear_emission,repeated_rotations=repeated_rotations,
+                                                   _pack_rotations=_pack_rotations))
     bound=[];binding_evidence=[]
     static_morphs={};morph_repeats=[]
     if source_model is not None:
-        cyclic_targets,binding_evidence=source_cyclic_bindings(scene,source_model,tracks)
+        cyclic_targets,binding_evidence=source_cyclic_bindings(scene,source_model,tracks,_slots=_rig_slots)
     for ti,track in enumerate(tracks):
         targets=names.get(track['node'],[]) if source_model is None else ([cyclic_targets[ti]] if cyclic_targets[ti] else [])
         if len(targets)!=1:
@@ -245,7 +262,9 @@ def bind_clip(scene, data, *, allow_incomplete=False, source_model=None, stepped
                 shapes=[m for m in mesh.get('morphs',[]) if m['source_id']==channel['source_morph_id']]
                 if len(shapes)!=1:
                     gaps.append(dict(reason='missing or ambiguous morph binding',node=track['node'],channel=channel));continue
-                value=copy.deepcopy(track);value['source_name']=value['node'];value['node']=shapes[0]['node'];value['channels']=[channel]
+                # Parsed track metadata is scalar; never duplicate the key
+                # arrays just to replace them with the selected channels.
+                value=dict(track,source_name=track['node'],node=shapes[0]['node'],channels=[channel])
                 # Multiple MorphObject controllers can alias one shape.
                 # A repeated constant reset is one effective write, not
                 # another additive morph. Do not discard animated curves.
@@ -264,7 +283,7 @@ def bind_clip(scene, data, *, allow_incomplete=False, source_model=None, stepped
                 gaps.append(dict(reason='unsupported animation encoding',node=track['node'],channel=channel))
             else:channels.append(channel)
         if channels:
-            value=copy.deepcopy(track);value['source_name']=value['node'];value['node']=targets[0];value['channels']=channels;bound.append(value)
+            bound.append(dict(track,source_name=track['node'],node=targets[0],channels=channels))
     bound,uv_overwrites=resolve_identical_static_uv_assignments(nodes,bound)
     bound,overwrites=resolve_constant_transform_overwrites(nodes,bound)
     overwrites+=uv_overwrites+morph_repeats

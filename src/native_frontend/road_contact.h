@@ -9,6 +9,18 @@
 #include <string>
 
 namespace radiata::frontend {
+// One critical bonus per action, even when a single motion reopens a
+// contact window or sweeps several opponents. A detached projectile owns
+// its own latch; the next swing cannot refresh a projectile still in flight.
+struct RoadCritical {
+    bool used=false;
+    bool accept(bool candidate){
+        if(!candidate||used)return false;
+        used=true;
+        return true;
+    }
+};
+
 // A0/8c sets Action+2c0 until the clip's A0/0c exit. Use the actual
 // local frame, not time since impact: recoil can change playback rate.
 struct RoadRecovery {

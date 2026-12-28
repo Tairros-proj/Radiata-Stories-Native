@@ -5,6 +5,7 @@ import struct
 
 from export_native_field_mesh import export as field_mesh
 from story_event_reader import inventory
+from native_combat_boundary import boundary
 from native_event_script import EventCompiler, bind_event_lifetimes
 from native_scene_assets import animation, records, require, scene_graph_layout
 from native_scene_script import name_at, number
@@ -101,7 +102,8 @@ def party_setup(rows):
                 'Changed party member preparation')
             result.append(restore[-1])
             i += len(restore)
-        elif op == 0x1b and w[0] == 0x10014 and rows[i+1]['opcode'] == 0x1b:
+        elif (op == 0x1b and w[0] == 0x10014 and rows[i+1]['opcode'] == 0x1b
+              and rows[i+1]['operands'][:1] == [0x70014]):
             window = rows[i:i+10]
             require([c['opcode'] for c in window] == [0x1b,0x1b,0x1b,15,0x1b,2,0x1b,15,0x1b,2]
                     and [c['operands'][0] for c in window if c['opcode'] == 0x1b] ==
@@ -166,7 +168,7 @@ def party_notices(disc, group, letters):
     return ('\n'.join(out)+'\n').encode('utf8')
 
 
-def field_triggers(disc, area):
+def field_triggers(disc, area, family=501):
     """Resolve contact -> map task -> first-visit dispatch; no inferred radius."""
     from field_event_reader import commands
     raw = disc.resource(area+206)
@@ -181,36 +183,109 @@ def field_triggers(disc, area):
             continue
         rows = list(commands(member(tasks,script)))
         for i,(pc,op,f,_,w) in enumerate(rows):
-            if (op,f,w) != (6,0,[501]) or rows[i+3][2] != 1:
+            if (op,f,w) != (6,0,[family]) or rows[i+3][2] != 1:
                 continue
             branch, load, clear, wait, transfer, stop = rows[i-1:i+5]
             require([r[1] for r in (branch,load,clear,wait,transfer,stop)] ==
                     [2,6,16,3,4,0] and branch[4][0] == 0x81000009 and branch[4][2] == 1
                     and clear[4] == [branch[4][1]] and wait[4] == [0x1000002]
-                    and transfer[4][0] in (2,3), 'Unsupported road event trigger')
+                    and transfer[4][0] in ((3,5) if family==502 else (2,3,6)), 'Unsupported road event trigger')
             yield area, contact, w[0], transfer[4][0], branch[4][1]
 
 
-def road_gates(disc):
+def _warning_branch(script, selector):
+    """Resolve ordered 'if flag != 0' jumps through the requested story branch."""
+    guards = []
+    for pc, op, mode, _, args in script:
+        require((op, mode)==(2,0) and len(args)==3 and args[0]>>24==0x81 and args[2]==0,
+                'Missing road warning predicate')
+        flag = args[1]
+        guards.append((flag,int(flag==selector)))
+        if flag != selector:
+            continue
+        target = pc + 16 + 4*(args[0]&0xffffff)
+        start, = [i for i,row in enumerate(script) if row[0]==target]
+        for i in range(start,len(script)-1):
+            if script[i][1]==0:
+                break
+            if script[i][1]==6 and script[i][4]==[809] and script[i+1][1:3]==(4,129):
+                return 80900+script[i+1][4][0], guards
+        break
+    raise ValueError('Missing road warning branch')
+
+
+def summons_gates(disc):
+    """Follow the 4541 route overlays on the fort approach and its far side.
+
+    The two Cuatour exits lead to different tasks. One tests the outgoing
+    flag and jumps to its fallback; the other tests the outgoing and return
+    flags in order before a later chapter. 502/4 and 502/5 set exactly one
+    of the pair while Jack can reach that junction.
+    """
+    from iso_field_routes import _report_rows
+    from iso_scenes import SUMMONS_FIELDS
+    from field_event_reader import commands
+    for area in SUMMONS_FIELDS:
+        raw = disc.resource(area+206)
+        prior = {}
+        for trigger,slot,dest,flag,value,mode in _report_rows(raw):
+            guards = prior.setdefault(trigger,[])
+            if flag == 4541:
+                require(slot and not dest and not value and mode == 0x81 and
+                        all(k in (1796,4542) and not v for k,v in guards),
+                        'Changed Cuatour gate priority')
+                script = list(commands(member(unpack_asset(member(raw,2)),slot)))
+                replies = [80900+r[4][0] for i,r in enumerate(script) if i and
+                           r[1:3] == (4,129) and script[i-1][1:3] == (6,0) and script[i-1][4] == [809]]
+                if len(replies) == 1:
+                    yield (area,trigger,flag,0,replies[0],replies[0]), list(guards)
+                else:
+                    first,second = script[:2]
+                    yes,tests = _warning_branch(script,4480)
+                    require(tests == [(4480,1)] and yes == replies[0], 'Changed outgoing route warning')
+                    if len(replies) == 2:
+                        require(first[4] == [0x81000002,4480,0] and second[1:3] == (2,0) and
+                                len(second[4]) == 1, 'Changed return warning jump')
+                        target = second[0]+8+4*second[4][0]
+                        start, = [i for i,r in enumerate(script) if r[0] == target]
+                        call = next(r for r in script[start:] if r[1] in (0,4))
+                        require(call[1:3] == (4,129) and 80900+call[4][0] == replies[1],
+                                'Changed return route warning')
+                    else:
+                        no,tests = _warning_branch(script,4481)
+                        require(len(replies) == 3 and tests == [(4480,0),(4481,1)] and no == replies[1] and
+                                script[2][4][1:] == [4542,0], 'Changed ordered return route warning')
+                    yield (area,trigger,flag,4480,yes,replies[1]), list(guards)
+            if mode:
+                guards.append((flag,value if mode==0x81 else 1-value))
+
+
+def _road_gates(disc):
     """Read ordered RBAD denial tasks, not the unconditional fall-through.
 
     A blocked route calls a local EVD that selects one of the common
     warnings. Encode its optional first predicate as well as the outer
     route test. Keep destination, flag and message IDs disc-derived.
     """
-    from iso_scenes import FIELD_MAPS
+    from iso_scenes import FIELD_MAPS, RETURN_FIELDS
     from field_event_reader import commands
-    for area in FIELD_MAPS:
+    for area in (*FIELD_MAPS, *RETURN_FIELDS):
         data = disc.resource(area+206)
         rbad = unpack_asset(member(data, 1))
         count, start = struct.unpack_from('<II', rbad, 8)
         tasks = unpack_asset(member(data, 2))
         for pc in range(start, start + count*40, 40):
             flag, value, *rest, mode, dest, trigger, event = struct.unpack_from('<9IHBB', rbad, pc)
-            if dest or not event or not mode or flag not in (4532, 4754, 4538):
+            if dest or not event or not mode or flag not in (4532, 4754, 4538, 1955):
                 continue
             require(not any(rest) and mode==0x81 and value==0, 'Changed road restriction')
             script = list(commands(member(tasks, event)))
+            if flag==1955:
+                # Only the post-report branch is in scope. Earlier tests belong
+                # to later chapters and must win over the report flag.
+                cue, guards = _warning_branch(script, 248)
+                yield (area, trigger, flag, 0, cue, cue), guards
+                continue
             messages = [r[4][0] for i,r in enumerate(script) if r[1:3]==(4,129) and
                         script[i-1][1]==6 and script[i-1][4]==[809]]
             require(1<=len(messages)<=2, 'Changed road response')
@@ -220,15 +295,85 @@ def road_gates(disc):
                 require(branch[1]==2 and branch[4][0]==0x81000002 and branch[4][2]==0
                         and script[1][1]==2, 'Unexpected road response selector')
                 conditional = branch[4][1]
-            yield area, trigger, flag, conditional, 80900+messages[0], 80900+messages[-1]
+            yield (area, trigger, flag, conditional, 80900+messages[0], 80900+messages[-1]), ()
+    from iso_field_routes import report_gates
+    yield from report_gates(disc)
+    yield from summons_gates(disc)
+
+
+def road_gates(disc):
+    for row, _ in _road_gates(disc):
+        yield row
+
+
+def landmarks(disc):
+    """Static task-99 placements, independent of later interaction scripts."""
+    from iso_earth_story import _rows, _float
+    from iso_scenes import WALKABLE_MAPS, LANDMARKS
+    for area in WALKABLE_MAPS:
+        tasks = unpack_asset(member(disc.resource(area+206),2))
+        from radiata_archive import members
+        if 99 not in members(tasks):
+            continue
+        rows = _rows(disc,area,99)
+        for owner,model in LANDMARKS:
+            loads = [w for _,op,f,_,w in rows if (op,f)==(32,1) and w[0]==owner]
+            if not loads:
+                continue
+            index, = [j for j,r in enumerate(rows) if r[1:3]==(21,1) and r[-1]==[owner]]
+            show,scale,position,yaw,slot = rows[index+1:index+6]
+            require(loads==[[owner,3,0x10000|model,0x10001]] and show[1:3]==(34,64)
+                    and scale[1:3]==(59,0) and _float(scale[-1][0])==8
+                    and position[1:3]==(48,128) and position[-1][0] in (0,65536)
+                    and yaw[1:3]==(45,0) and yaw[-1][0]==0x101c8
+                    and slot[1]==20 and slot[-1][:2]==[3856,1000], 'Changed landmark placement')
+            yield area,owner,model,*map(_float,position[-1][1:]),_float(yaw[-1][-2])
+
+
+def arrival_timing(disc,area):
+    """Task 0 holds clock flag 99 around the entry barrier and fade."""
+    from iso_earth_story import _rows,_float
+    ticks=0
+    fade=barriers=0
+    for _,op,mode,_,w in _rows(disc,area,0):
+        if (op,mode,w)==(16,0,[99]):
+            require(barriers==1 and 0<ticks<=3600 and 0<fade<=3600,'Missing arrival timing')
+            return int(ticks),fade
+        if (op,mode)==(3,0) and w[0]==1:
+            duration=_float(w[1])
+            require(duration.is_integer() and duration>=0,'Invalid arrival clock hold')
+            ticks+=duration
+        elif (op,mode,w)==(3,0,[0x7ff0002]):
+            barriers+=1
+        elif op==0x67:
+            require(not fade and mode==0 and w[0]>>16==0xf010,'Unknown arrival fade')
+            fade=w[0]&65535
+    raise ValueError(f'Missing field clock release on map {area}')
 
 
 def road_events(disc):
+    from iso_scenes import RETURN_FIELDS, SUMMONS_FIELDS
     entries = list(field_triggers(disc,49))
     require([e[3] for e in entries] == [2,3], 'Missing first visit Earth Valley events')
+    fort=list(field_triggers(disc,60,502))
+    require(fort==[(60,872,502,3,1686)],'Changed Cuatour fort approach')
+    entries.extend(fort)
+    if 248 in SUMMONS_FIELDS:
+        border=list(field_triggers(disc,248,502))
+        require(border==[(248,1639,502,5,4480)],'Changed Elf Region intercept')
+        entries.extend(border)
     rows = [' '.join(map(str,e)) for e in entries]
-    gates = [' '.join(map(str,row)) for row in road_gates(disc)]
-    return ('\n'.join([f'RADIATA_ROAD_EVENTS_V2 {len(rows)}', *rows, str(len(gates)), *gates])+'\n').encode('ascii')
+    gates, checks = [], []
+    for row, guards in _road_gates(disc):
+        gates.append(' '.join(map(str,row)))
+        if guards:
+            checks.append(' '.join(map(str,(*row[:2],len(guards),*(x for pair in guards for x in pair)))))
+    props = [' '.join(map(str,row)) for row in landmarks(disc)]
+    timing = [' '.join(map(str,(area,*arrival_timing(disc,area)))) for area in (*RETURN_FIELDS,*SUMMONS_FIELDS)]
+    return ('\n'.join([f'RADIATA_ROAD_EVENTS_V2 {len(rows)}', *rows, str(len(gates)), *gates,
+                       f'RADIATA_LANDMARKS_V1 {len(props)}',*props,
+                       f'RADIATA_ARRIVALS_V1 {len(timing)}',*timing,
+                       f'RADIATA_GATE_GUARDS_V1 {len(checks)}',*checks])+'\n').encode('ascii')
 
 
 def rail_pose(raw, eye_name, actor):
@@ -275,6 +420,54 @@ def rail_pose(raw, eye_name, actor):
     return sample(eyes, i, u), sample(aims, segment, t), fov
 
 
+def placement_floors(rlf):
+    """Static RLF2 normal groups, including floors behind movement barriers.
+
+    A seated actor can be inside a desk's non-walkable footprint. The
+    navigation export deliberately removes such faces; EVD 30 does not.
+    """
+    groups = boundary(rlf)['groups']
+    count, start = struct.unpack_from('<HI', rlf, 6)
+    def vertex(index, origin):
+        require(index < count, 'Bad RLF placement index')
+        point = struct.unpack_from('<3f', rlf, start + 16*index)
+        require(all(math.isfinite(v) and abs(v) <= 1e8 for v in point), 'Invalid RLF placement vertex')
+        return tuple(v+offset for v,offset in zip(point,origin))
+    floors = []
+    for group in groups:
+        if not group['eligible']:
+            continue
+        pos = group['source_offset']
+        size, = struct.unpack_from('<H', rlf, pos+4)
+        faces = []
+        for i in range(size):
+            ids = struct.unpack_from('<3H', rlf, pos+48+12*i)
+            faces.append(tuple(vertex(k,group['origin']) for k in ids))
+        floors.append(faces)
+    return floors
+
+
+def snap_placement(floors, position):
+    """Choose one plane per normal group, preferring support below (+Y)."""
+    x, y, z = position
+    def edge(a, b):
+        return (b[0]-a[0])*(z-a[2]) - (b[2]-a[2])*(x-a[0])
+    hits = []
+    for faces in floors:
+        for a,b,c in faces:
+            u,v,w = edge(b,c),edge(c,a),edge(a,b)
+            if min(u,v,w) < 0 or not u+v+w:
+                continue
+            height = (u*a[1]+v*b[1]+w*c[1])/(u+v+w)
+            if height >= y-250:
+                hits.append(height)
+            break
+    if not hits:
+        return position
+    height = min(hits,key=lambda h:(h<y,abs(h-y)))
+    return [x,struct.unpack('<f',struct.pack('<f',height))[0],z]
+
+
 class MissionCompiler(EventCompiler):
     qualified_banks = True
 
@@ -287,6 +480,8 @@ class MissionCompiler(EventCompiler):
         self.residents = set()
         self.field_switch = False
         self.inherited = {}
+        self.returning_party = False
+        self.placement_floors = {}
 
     def inherit_field(self, event):
         """Reconstitute residents normally supplied by the incoming field."""
@@ -401,6 +596,17 @@ class MissionCompiler(EventCompiler):
             return [ins('service', 'story_notice', [key]),
                     ins('wait_service', 'story_notice', [key & 65535], batch=False),
                     ins('set_variable', integers=[18,-1])]
+        if op == 0x1b and f == 1 and w == [0x70005,50,0x80008000,0xffff0000]:
+            return service('location_banner',self.background,w[1])
+        if op == 0x12 and f in (4,24):
+            require(len(w)==1 and 0<=w[0]<4096,'Bad clock local')
+            return service('clock_capture' if f==4 else 'clock_commit_schedules',w[0])
+        if op==0x14 and f==0 and w[:1]==[0xf11]:
+            require(len(w)==3 and 0<=w[1]<4096,'Bad event local')
+            return service('local_add',w[1],(w[2]^0x80000000)-0x80000000)
+        if op==0x29 and f in (1,3):
+            require(len(w)==1,'Bad route control')
+            return service('suspend_waypoints',self.identity(w[0]),int(f==3))
         if op == 0x1b and f == 0 and w in ([0x10014], [0x20014]):
             return service('dialogue_cancel')
         if op == 0x14 and f == 0 and w[0] == 0xf00:
@@ -410,6 +616,10 @@ class MissionCompiler(EventCompiler):
             return seq(ins('noop'))
         if op == 0x19 and f in (0, 2) and len(w) == 1:
             require(self.default_actor and w[0] >> 16, 'Missing personal inventory owner')
+            if self.returning_party and ('ensure' in c or 'take' in c):
+                require(w[0]>>16==1,'Conditional equipment count changed')
+                return service('inventory_ensure' if f==0 else 'inventory_take_if_present',
+                               self.default_actor,w[0]&65535)
             return service('inventory_adjust', self.default_actor, w[0] & 65535,
                            (-1 if f == 2 else 1) * (w[0] >> 16))
         if op == 0x1a and f == 2 and len(w) == 1:
@@ -423,7 +633,8 @@ class MissionCompiler(EventCompiler):
             return seq(ins('enable', self.actor(9900), [1,0]))
         if op == 0x1c:
             self.entry = w[0] >> 16
-        if op == 0x10 and f == 0 and w[0] & 65535 in FIELD_STORY_FLAGS:
+        if op == 0x10 and f == 0 and (w[0]&65535 in FIELD_STORY_FLAGS or
+                                      self.returning_party and 240<=w[0]&65535<8000):
             return [ins('service','story_flag',[w[0]&65535,w[0]>>16]),*super().one(c)]
         if op == 0x12 and f == 0x10:
             return adjusted(*w, flags=0)
@@ -502,10 +713,20 @@ class MissionCompiler(EventCompiler):
                     return seq(ins('rotation', self.actor(actor), numbers=[0,yaw,0]))
                 return seq(ins('turn', self.actor(actor), numbers=[0,yaw,0,rate,blend]))
         if op == 0x30 and f == 0x81:
-            self.placements[self.identity(w[0])] = list(map(number,w[2:]))
+            position = list(map(number,w[2:]))
+            if self.returning_party and len(w)==5 and w[1] in (0x10000,0x10002):
+                # The current map still owns placement during a prefetch.
+                # Snap before recording the mark for gaze, rail and handoff.
+                if self.background not in self.placement_floors:
+                    data = self.disc.resource(self.background+206)
+                    self.placement_floors[self.background] = placement_floors(unpack_asset(member(data,5)))
+                position = snap_placement(self.placement_floors[self.background], position)
+                w = [w[0],w[1],*struct.unpack('<3I',struct.pack('<3f',*position))]
+                c = dict(c, operands=w)
+            self.placements[self.identity(w[0])] = position
             if w[1] in (0x10002,2) and len(w) == 5:
                 return seq(ins('position_keys', self.actor(w[0]), [1,1],
-                               [w[1] & 65535, *map(number,w[2:])]))
+                               [w[1] & 65535, *position]))
         if op == 0x31 and f == 1:
             if w[1:3] == [0x26f,3] and len(w) == 14:
                 return seq(ins('aim_weights',self.actor(w[0]), numbers=list(map(number,w[3:6]))))
@@ -535,6 +756,16 @@ class MissionCompiler(EventCompiler):
             return service('ambient_autospawn',1)
         if op == 0x44 and 'switch' in c:
             return self.field_transition(c)
+        if op==0x47 and f==0x53 and len(w)==4:
+            # Hide the named subtree, including children. Bit 4 clears
+            # shadow casting on a light with the same name. Only accept
+            # a geometry-only target; never strip a live light control.
+            target=name_at(struct.pack('<4I',*w),0)
+            data=unpack_asset(member(self.disc.resource(self.background+206),3))
+            require(target in self.nodes[str(self.background)] and
+                    data.count(target.encode('ascii')+b'\0')==1 and target.startswith('EVA_'),
+                    'Unknown light/geometry visibility owner')
+            return super().one(dict(c,flags=f&~0x10))
         if op == 0x48 and f in (0x80,0x81) and w == [4]:
             # Hide the automatic map group while the event owns the moving
             # gate. Keep the independently keyed door itself visible.
@@ -571,6 +802,8 @@ class MissionCompiler(EventCompiler):
             return seq(ins('release_clip',self.nodes[str(self.background)][c['gate']],[1]))
         if op == 0x71 and f == 0 and not w:
             return [self.field_music(), *super().one(c)]
+        if op == 0x24 and f == 1 and len(w) == 3 and w[1] == 17:
+            return service('actor_play_speed',self.identity(w[0]),w[2])
         if op == 0x74 and f == 9:
             self.effect_bank = w[0]
         if op == 0x75 and f == 0 and w[0] == 0x200000 and len(w) == 4:
@@ -583,8 +816,12 @@ class MissionCompiler(EventCompiler):
             return seq(ins('service','effect_bank',[self.background]),
                        ins('service','sound_effect',[0x890000,w[1],w[2],64 if f else w[3]]))
         if op == 0x75 and f == 0 and w[0] == 0x280000 and len(w) == 4:
+            from iso_media import AMBIENT_LAYERS
+            layers=AMBIENT_LAYERS.get(w[1],(None,))
             return seq(ins('service','effect_bank',[self.background]),
-                       ins('service','sound_effect',[0x290000,*w[1:]]))
+                       *(ins('service','sound_effect',[0x290000,w[1]+1000*i,*w[2:]])
+                         for i in range(len(layers))),
+                       *([ins('service','effect_bank',[self.effect_bank])] if self.effect_bank else []))
         if op == 0x79 and f == 4 and not w:
             return service('listener_player')
         if op == 0x8a and f in (0,0x80) and not w:
@@ -599,6 +836,18 @@ def link_rows(rows, following=None):
     rows = [dict(c) for c in rows]
     require(rows and rows[-1]['opcode'] == 0, 'Missing event exit')
     if following is not None:
+        # Some events put unreachable voice cleanup after their terminal
+        # jump. No live branch may enter that suffix. The next event owns
+        # its own voice namespace and lifetime boundary.
+        if (len(rows)>=3 and rows[-3]['opcode']==1 and rows[-2]['opcode']==0x74
+                and rows[-2]['flags']==31 and rows[-2]['operands']==[0]):
+            for branch in rows:
+                if branch['opcode']==2:
+                    w=branch['operands']
+                    delta=((w[0]&0xffffff)^0x800000)-0x800000
+                    require(branch['byte_offset']+4*(1+len(w)+delta)<rows[-2]['byte_offset'],
+                            'Branch enters a post-transfer suffix')
+            del rows[-2]
         require(rows[-2]['opcode'] == 1 and rows[-2]['flags'] == 1 and
                 rows[-2]['operands'] == [following], 'Changed next scene')
         rows[-2]['linked'] = following
@@ -611,13 +860,16 @@ def link_rows(rows, following=None):
         group['batch'] = True
         del rows[-2]
     else:
-        if rows[-2]['opcode'] == 0x1b:
+        if rows[-2]['opcode'] == 0x1b and rows[-3]['opcode']==6:
             # The location banner belongs to the receiving field controller.
             require(rows[-3]['opcode'] == 6 and rows[-3]['operands'] == [809] and
                     rows[-2]['operands'] == [0x70005,50,0x80008000,0xffff0000],
                     'Changed field entrance banner')
             del rows[-3:-1]
-        require((rows[-2]['opcode'],rows[-2]['operands']) in ((0x8a,[]),(0x10,[0])) and
+        last = rows[-2]
+        if last['opcode']==27 and last['flags']==1 and last['operands']==[0x70005,50,0x80008000,0xffff0000]:
+            last=rows[-3]
+        require((last['opcode'],last['operands']) in ((0x8a,[]),(0x10,[0])) and
                 any(c['opcode'] == 0x55 for c in rows), 'No field camera at story end')
         activation = next((r for r in reversed(rows) if r['opcode'] == 0x44),None)
         if activation:
@@ -634,6 +886,7 @@ def link_rows(rows, following=None):
             require(other['opcode'] == 0x19 and other['flags'] == 2 and
                     other['operands'] == [0x10000|w[0]], 'Unexpected unequip destination')
             c['remove'] = True
+            other['take'] = True
         if op == 2 and w[0] == 0x90000002:
             # This is the initial kit on the party's first formation.
             # The item is granted only if not owned; the skip target still
@@ -645,19 +898,42 @@ def link_rows(rows, following=None):
                     equip['operands'] == grant['operands'] and
                     equip['byte_offset'] == c['byte_offset']+24,
                     'Unknown equipment grant condition')
+            grant['ensure'] = True
             c.update(opcode=15, operands=[])
     return rows
 
 
 def compile_mission(disc, index, name, sources, models, motions, nodes, dialogue):
     from iso_dialogue import EVENTS
+    from iso_field_routes import entry_holds
     order = EVENTS[name]
     compiler = MissionCompiler(disc, index, models, motions, nodes, dialogue)
-    if name not in ('arrival','gate'):
+    compiler.entry_holds = entry_holds(disc,sources)
+    # Events entered from a live field inherit the current map. The
+    # first 0x40 can be a prefetch for several dialogue pages later.
+    inherited={'summons':163, 'helencia':60, 'elfborder':248}.get(name)
+    if inherited:
+        compiler.returning_party=True
+        compiler.background=inherited
+        # An event that never changes maps hands back the same field,
+        # not point 1 of a newly loaded area. Use the final scripted pose.
+        if not any(c['opcode'] in (0x40,0x44) for e in order for c in sources[e]):
+            compiler.entry=0
+        compiler.selected[1]=3
+        compiler.residents.add(1)
+    elif name not in ('arrival','gate'):
         compiler.background = next(r['operands'][0] for r in sources[order[0]] if r['opcode'] == 0x40)
     code, coverage = [], []
     for event, following in zip(order, (*order[1:], None)):
         rows = link_rows(party_setup(sources[event]), following)
+        if compiler.entry==0 and inherited:
+            # Map-task events inherit the triggering actor. Convert the
+            # implicit target form without altering branch offsets.
+            require(not any(r['opcode']==0x15 for r in rows),'Field task rebinds its target')
+            for r in rows:
+                if r['opcode'] in (0x22,0x3b,0x30,0x2d) and not r['flags']&1:
+                    r['flags'] |= 1
+                    r['operands']=[9900,*r['operands']]
         if name == 'escort':
             leader = next(r for r in rows if r['opcode'] == 0x20 and r['operands'][0] == 1)
             start = next(r for r in rows if r['opcode'] == 0x23)
@@ -668,6 +944,11 @@ def compile_mission(disc, index, name, sources, models, motions, nodes, dialogue
         offset = len(code)
         if name in ('arrival','gate'):
             code.extend(compiler.inherit_field(event))
+        if inherited and event==order[0]:
+            require(str(inherited) in nodes and (1,3) in {(m['actor'],m['model']) for m in models},
+                    'Unbound inherited location or leader model')
+            code.extend([ins('enable',f'Map/{inherited}',[1,0]),
+                         ins('select_model',compiler.actor(1),[3])])
         fragment = compiler.compile(rows)
         start = len(code)
         for op in fragment['instructions']:

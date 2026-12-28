@@ -46,9 +46,11 @@ public:
     void advance(double seconds,bool confirm=false);
     const auto& fieldHandoff()const{return services_.field;}
     void beginField(const AssetProfiles&,FieldHandoff,const StoryScene& source);
-    void beginField(const AssetProfiles&,const FieldSave& save,bool restore=true);
+    void beginField(const AssetProfiles&,const FieldSave& save,bool restore=true,
+                    std::optional<FieldPlayer::EventPlacement> placement={});
     FieldSave snapshot()const;
     bool applyHealing(const HealingCatalog&,unsigned item,unsigned actor);
+    bool discard(const struct BagRemoval&);
     bool equip(const FieldGear&,unsigned slot,unsigned item);
     bool setChain(const FieldGear&,const std::vector<unsigned>&);
     void settleBattle(const FieldSave& rewards,bool victory,bool fled=false);
@@ -65,6 +67,11 @@ public:
     auto notice()const{return services_.notice;}
     void draw();
     void retainForTransition(scene::GpuScene& next){next.retainScene(renderer_);}
+    std::shared_ptr<AudioSource> beginRoadTransition(){
+        renderer_.retainScene(renderer_);
+        return sound_->hasEffect(0,99)?sound_->isolatedEffect(0,99,112):nullptr;
+    }
+    void drawRoadTransition(float tick,uint32_t seed);
     void viewport(uint32_t width,uint32_t height){if(width&&height){const auto size=worldRenderSize(width,height);renderer_.resize(size.width,size.height);}}
     void qualityTarget(WorldRenderSize size,float aspect=scene::ViewLayout::original){
         renderer_.setRemastered(true);
@@ -113,6 +120,7 @@ private:
     std::map<uint32_t,Notice> notices_;
     FieldNotice awardArt_;
     uint32_t noticeAge_=0;
+    uint32_t arrivalLabelTicks_=180;
     std::unique_ptr<FieldPlayer> field_;
     std::shared_ptr<const FieldGear> fieldGear_;
     std::vector<std::pair<unsigned,unsigned>> walkingParty_;
@@ -120,13 +128,17 @@ private:
     // One unmodified integer pose. A field update and the immediately
     // following draw can share it; no seek or fractional tick is cached.
     std::optional<scene::Frame> fieldPose_;
+    std::vector<scene::Frame> catchupPoses_;
     std::unique_ptr<FieldDialogue> fieldDialogue_;
     struct Ambient {uint32_t bank,id,volume,pan;};
     std::multimap<uint32_t,Ambient> ambience_;
     uint32_t soundingMap_=0;
-    bool pendingConfirm_=false,pendingKick_=false;
+    bool shotLoopPlaying_=false;
+    uint32_t movingGateBank_=0;
+    bool pendingConfirm_=false,pendingKick_=false,pendingFieldSkip_=false;
     void drawNotice(std::vector<scene::CanvasSprite>&,const Notice&)const;
     void drawAt(double);
+    void traceField(const scene::Frame&,uint64_t)const;
     void acquisition(uint32_t cue,uint64_t tick);
 };
 }

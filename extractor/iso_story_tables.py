@@ -5,7 +5,7 @@ import struct
 
 from extract_radiata_resources import character_resource_id
 import field_event_reader as field
-from iso_dialogue import EVENTS, MISSION_FILES, event_commands, events, text
+from iso_dialogue import EVENTS, MISSION_FILES, event_commands, events, scene_folder, text
 from iso_media import recipe as media_recipe
 from iso_motions import recipe as motion_recipe
 from iso_source import Disc
@@ -21,11 +21,12 @@ REST = "Config/field-rest.txt"
 SLEEP = "Config/field-extra-motions.txt"
 DOOR = "Config/field-door-motions.txt"
 AUDIO = {f"Config/{component}-audio.txt": component for component in EVENTS}
-from iso_scenes import WALKABLE_MAPS as ESCORT_FIELDS
+from iso_scenes import REPORT_FIELDS, SUMMONS_FIELDS, WALKABLE_MAPS as ESCORT_FIELDS
 MISSION_FIELDS = {"escort": ESCORT_FIELDS}
-INHERITED_FIELDS = {"arrival": 49, "gate": 49}
+INHERITED_FIELDS = {"arrival": 49, "gate": 49, "summons": 163, "helencia": 60, "elfborder": 248}
 FIELD_AUDIO = {f"Config/{component}-{kind}.txt": component for component in MISSION_FIELDS
                for kind in ("ambient", "field-music")}
+SHARED_FIELD_EFFECTS = (6, 7, 15, 23, 24, 50, 51)
 
 
 def recipes():
@@ -69,6 +70,7 @@ def _field_motions(jack, bank_id, clips):
 def _rest(disc, jack):
     """Resolve the map-163 save contact, then follow the uniform branch in 800:5."""
     from export_native_field_mesh import export as mesh
+    from iso_earth_story import castle_calendar
     area = 163
     raw = disc.resource(area + 206)
     tasks = unpack_asset(member(raw, 2))
@@ -115,7 +117,7 @@ def _rest(disc, jack):
     values = (*start, *wake, *finish, hour, dark, light, delay, variable, delta)
     yield REST, text(["RADIATA_REST_V1 1",
                       f'{area} {contact} "cast/{flag_id}/1/event-1401/" "cast/1/3/event-{bank:04x}/"',
-                      " ".join(f"{x:.9g}" for x in values)])
+                      " ".join(f"{x:.9g}" for x in values), castle_calendar(disc)])
 
 
 def _door_clips(disc):
@@ -153,10 +155,10 @@ def mission_ambient(disc, area):
     return rows
 
 
-def _mission_field(disc, component):
+def _mission_field(disc, component, areas=None):
     from iso_media import AMBIENT_LAYERS
     ambient, score = [], []
-    for area in MISSION_FIELDS[component]:
+    for area in MISSION_FIELDS[component] if areas is None else areas:
         data = unpack_asset(member(disc.resource(area + 206), 2))
         cue, = [w[0] & 65535 for _, op, _, _, w in field.commands(member(data, 0)) if op == 0x70]
         score.append((area, cue))
@@ -245,11 +247,66 @@ def _event_audio(component, group, disc=None):
     return music, effects
 
 
-def _effect(component, bank, cue, *, alias=None):
-    owner = bank if alias is None else alias
-    path = f"Audio/Effects/{component.capitalize()}/bank-{owner:03d}/cue-{cue:03d}.wav"
+def _effect_path(component, owner, cue):
+    path = f"Audio/Effects/{scene_folder(component)}/bank-{owner:03d}/cue-{cue:03d}.wav"
     media_recipe(path)
+    return path
+
+
+def _effect(component, bank, cue, *, alias=None):
+    path = _effect_path(component, bank if alias is None else alias, cue)
     return f'{bank} {cue} "{path}"'
+
+
+def field_effect_path(bank, cue):
+    """Shared, event and actor-attached effects in the escort mixer."""
+    if not bank and cue < len(EFFECT_NAMES):
+        return f'Audio/Effects/{EFFECT_NAMES[cue]}.wav'
+    if bank in SUMMONS_FIELDS:
+        group,owner={216:('trainee',166),217:('departure',160),220:('escort',500)}.get(cue,('escort',bank))
+        return _effect_path(group,owner,cue)
+    if bank in REPORT_FIELDS:
+        # Keep each emitter's own map key. Share only PCM-identical
+        # programs, including the normal hinge program from the castle.
+        group, owner = {225: ("escort",173), 217: ("departure",160),
+                        180: ("escort",21), 265: ("escort",173),
+                        285: ("trainee",384)}.get(cue, ("escort",bank))
+        return _effect_path(group, owner, cue)
+    group = "trainee" if not bank and cue in SHARED_FIELD_EFFECTS else "escort"
+    return _effect_path(group, bank, cue)
+
+
+def track_path(component, cue):
+    folder = "Postcombat" if component == "meeting" and cue == 38 else scene_folder(component)
+    if component in MISSION_FILES:
+        folder = {35: "Opening", 103: "Trainee", 101: "Meeting",
+                  16: "Escort", 45: "Escort"}.get(cue, folder)
+        if component in ('summons','helencia'):
+            folder = {6: 'Escort', 54: 'Escort'}.get(cue, folder)
+        if component=='elfborder' and cue==11:
+            folder='Escort'
+    return f"Audio/Music/{folder}/track-{cue:03d}.wav"
+
+
+def report_media(disc):
+    """Exact refresh set for the report events and their castle district."""
+    from iso_caravan import REPORT
+    from iso_earth_story import story_media
+    from iso_field_routes import report_gates, report_rooms
+    from iso_field_speech import _warnings
+    paths = story_media(disc, REPORT)
+    paths.update(('Config/escort-ambient.txt','Config/escort-field-music.txt','Config/field-portraits.txt',
+                  'Config/field-talk.txt','Config/field-lines.txt'))
+    cues = {cue for (*_, first, second), _ in report_gates(disc) for cue in (first,second)}
+    for area, _, _, doors, contacts in report_rooms(disc):
+        paths.update(field_effect_path(*door['sound']) for door in doors)
+        cues.update(cue for _,cue,*_ in contacts if cue)
+    calls = dict(_warnings(disc))
+    paths.update(f'Audio/Voice/Field/cue-{calls[c]:06d}.wav' for c in cues)
+    score, ambient = _mission_field(disc,'escort',REPORT_FIELDS)
+    paths.update(track_path('escort',cue) for _,cue in score if cue)
+    paths.update(field_effect_path(area,cue) for area,cue,*_ in ambient)
+    return paths
 
 
 def _field_audio(disc, jack, music, effects):
@@ -302,21 +359,44 @@ def _audio(disc, group, component, jack, routes=None):
     elif component in MISSION_FILES:
         if routes is not None:
             score, ambient = routes
-            from iso_field_routes import earth_doors, automatic_gates
+            from iso_field_routes import earth_doors, automatic_gates, entry_gates
             effects.update(d['sound'] for d in earth_doors(disc))
             effects.update(d['sound'] for d in automatic_gates(disc))
+            effects.update(d['sound'] for d in entry_gates(disc) if d['sound'][1])
             effects.update((area,cue) for area in (446,448,449,451,459,460) for cue in (200,322))
             music.update(cue for _, cue in score if cue)
             effects.update((area, key) for area, key, *_ in ambient)
             music.update(encounter_music(disc, (500, 8, 1, 10)))
             if component=='escort':
-                from iso_field_shots import audio_events
+                from iso_field_shots import audio_events, meeting_effects
+                from iso_mine_events import shake_sounds
+                effects.update(shake_sounds(disc))
+                effects.update(meeting_effects(disc))
                 tracks, cues = audio_events(disc)
+                music.update(tracks)
+                effects.update(cues)
+                import iso_caravan
+                tracks, cues = iso_caravan.audio_events(disc)
                 music.update(tracks)
                 effects.update(cues)
         score = sorted(music)
         rows = []
         for bank, cue in sorted(effects):
+            # A cinematic can also request a regular interaction sound
+            # (e.g. the common actor-bound knocks). The field owns one
+            # catalog entry per (bank, cue), regardless of emitter type.
+            if routes is not None and not bank and (cue < len(EFFECT_NAMES) or cue in SHARED_FIELD_EFFECTS):
+                continue
+            if (routes is not None and bank in REPORT_FIELDS) or bank in SUMMONS_FIELDS:
+                rows.append(f'{bank} {cue} "{field_effect_path(bank,cue)}"')
+                continue
+            if (component,bank,cue)==('summons',819,316):
+                from iso_media import AMBIENT_LAYERS
+                for part in range(len(AMBIENT_LAYERS[cue])):
+                    path=f'Audio/Effects/Summons/bank-{bank}/cue-{cue}-layer-{part}.wav'
+                    media_recipe(path)
+                    rows.append(f'{bank} {cue+part*1000} "{path}"')
+                continue
             # Preserve each map owner in the mixer; identical loop samples
             # can share one file across scenes and field routes.
             sheet, alias = component, bank
@@ -333,6 +413,9 @@ def _audio(disc, group, component, jack, routes=None):
                                 181: ("escort", 49), 205: ("escort", 20)}.get(cue, (component, bank))
                 if 20 <= bank <= 40 or 440 <= bank <= 467:
                     alias = {285:20,180:21,188:21,182:440,215:440,224:440}.get(cue,alias)
+                if component=='summons':
+                    sheet, alias = {180:("escort",21),225:("escort",173),240:("trainee",163),
+                                    182:("escort",440)}.get(cue,(sheet,alias))
                 # Opposite sides of the Earth Valley entrance share the
                 # same sequence and samples but retain their map ownership.
                 if (component,bank,cue)==("escort",49,287):
@@ -341,8 +424,7 @@ def _audio(disc, group, component, jack, routes=None):
         if routes is not None:
             # Menu, item notices, kicks and common interactions share the
             # already-installed effects with the first playable field.
-            rows.extend(f'0 {i} "Audio/Effects/{stem}.wav"' for i, stem in enumerate(EFFECT_NAMES))
-            rows.extend(_effect("trainee", 0, cue) for cue in (6, 7, 15, 23, 24, 50, 51))
+            rows.extend(f'0 {i} "{field_effect_path(0,i)}"' for i in (*range(len(EFFECT_NAMES)), *SHARED_FIELD_EFFECTS))
             # The field and training player share Jack's weapon, hit and
             # reaction owners. The combat catalog also covers common cue 17.
             from iso_battle import Battle
@@ -364,13 +446,11 @@ def _audio(disc, group, component, jack, routes=None):
         path = common(94)
         media_recipe(path)
         rows.append(f'0 94 "{path}"')
-    tracks = []
-    for cue in score:
-        folder = "Postcombat" if component == "meeting" and cue == 38 else component.capitalize()
-        if component in MISSION_FILES:
-            folder = {35: "Opening", 103: "Trainee", 101: "Meeting",
-                      16: "Escort", 45: "Escort"}.get(cue, folder)
-        tracks.append(f'0 {cue} "Audio/Music/{folder}/track-{cue:03d}.wav"')
+    # A party window uses the common acquisition cue even outside a
+    # walkable field. Keep the binding in the same bundle as its notice.
+    if component in ('summons','elfborder'):
+        rows.append(_effect('trainee',0,6))
+    tracks = [f'0 {cue} "{track_path(component,cue)}"' for cue in score]
     return text([f"RADIATA_SCENE_AUDIO_V1 {len(tracks)} {len(rows)}", *tracks, *rows],
                 crlf=component == "opening")
 

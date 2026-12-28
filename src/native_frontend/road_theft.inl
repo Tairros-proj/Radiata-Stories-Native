@@ -24,9 +24,9 @@ bool RoadBattle::resolveTheft(size_t i,size_t j,unsigned clip,unsigned parameter
         ++queue.carried;
     }else{
         // Monster drops are validated as one slot by iso_road_fighters.
-        // Do not turn NPC possessions into extra end-of-battle drops.
+        // The ordinary NPC reward shares this slot; growth grants do not.
         item=b.info.actor<=304?b.theft.personal:b.info.item;
-        if(!medicine_.stealable(item)||medicine_.stock(save_,item)>=99||
+        if(!medicine_.stealable(item)||!bagCatalog_.space(save_,loadout_,item)||
            !queue.take(b.theft,item,save_.progress.inventory))return false;
     }
     dialogue_->theft(speaker,lost,item,medicine_.itemName(item));

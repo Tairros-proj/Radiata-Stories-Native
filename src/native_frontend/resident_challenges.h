@@ -88,6 +88,10 @@ public:
         auto& duty=it->second;
         if(duty.blocked)return 0u; // contact, but no speech, increment or challenge
         auto& p=programs_[duty.program];
+        // Task 5 sets the same property 29 introduction bit as talk task 4.
+        // This is permanent, unlike the per-shift warning/retry state.
+        // Never rewind an existing conversation to its first repeat.
+        state.counters.try_emplace(0x50020000u|p.actor,1u);
         auto& saved=state.counters[key(p.actor)];
         saved=synchronized(state,saved,duty.role);
         if(saved&refusal)return p.pages[Refused];

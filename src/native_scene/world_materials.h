@@ -4,10 +4,17 @@
 #include <cmath>
 
 namespace radiata::scene {
+// A masked leaf, tuft or flower can be consistently wound but still be
+// visible from both sides. Use the draw's authored side policy for those
+// cutouts; retain the camera cutaway for solid room shells. Old packages
+// without a side policy continue to use the previous orientation rule.
+inline bool cullSurface(const Material& material,SurfaceSides part,bool cutout){
+    const auto sides=part==SurfaceSides::Inherit?material.sides:part;
+    return material.cullBack&&!(cutout&&sides==SurfaceSides::Both);
+}
 // Static field shells are viewed through their exterior. The extractor
 // preserves both winding conventions, including pre-reflected geometry.
-// Only cull uniformly wound opaque geometry. Do not touch story scenes,
-// characters, double-sided leaves, light shafts or particles.
+// Classify winding here. cullSurface chooses the final policy per draw.
 inline void orientFieldSurfaces(Scene& scene){
     for(auto& mesh:scene.meshes){
         if(!mesh.id.starts_with("Map/")||mesh.material.blend!=Blend::Opaque||

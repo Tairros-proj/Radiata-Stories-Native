@@ -21,13 +21,34 @@ def prop_events(raw, area, bindings, name):
         fields = line.split()
         if len(fields) == 11 and fields[0] == '1' and 200 <= int(fields[1]) < 298:
             faces[int(fields[1])].append(' '.join(fields[2:]))
+    tasks = members(bank)
     for event, triangles in faces.items():
+        # RLF contact indices are not themselves prop scripts. Field 55
+        # has volumes 203/204 but neither has an RBAD task; 202 does.
+        if event not in tasks:
+            continue
         rows = inventory(member(bank, event))['instructions']
         if not any(r['opcode']==0x30 and r['flags']==0x33 and
                    struct.pack('<4I',*r['operands'][3:7]).rstrip(b'\0')==b'FootBox_R1'
                    for r in rows):
             continue
         moves = [r['operands'] for r in rows if r['opcode']==0x45]
+        # A looping prop interrupts its entire rig, waits on the root
+        # controller, then resumes the ambient loop. Marker times belong
+        # to each child, not the parent (the crown has a longer period).
+        if moves and moves[0][0]==0x1a:
+            label=moves[0][1:5]
+            shake=(0x45,11,[0x1a,*label,0x40400000,0x40800000])
+            wait=(3,1,[0x8001000a,*label])
+            idle=(0x45,11,[0xffff0012,*label,0x3f800000,0x40000000])
+            program=[(o,f,w) for _,o,f,_,w in commands(member(bank,event))]
+            require(program[-5:]==[shake,wait,idle,(15,0,[]),(0,0,[])] and len(moves)==2,
+                    'Unknown looping kick reaction')
+            target=bindings[struct.pack('<4I',*label).split(b'\0')[0].decode('ascii')]
+            initial=any((o,f,w)==idle for _,o,f,_,w in commands(member(bank,0)))
+            yield dict(map=area,event=event,faces=triangles,opening=[(target,3,4)],closing=[],
+                       flag=0,item=0,quantity=0,title='',resume=(1,2,initial))
+            continue
         # A chest has a second, persistent hinge in addition to the ordinary
         # shake. Preserve its open marker, and the close-on-full-bag pair.
         if moves and moves[0][-2:] == [0x41f00000]*2:
@@ -66,10 +87,16 @@ def prop_curves(track, node):
         return reaction_curves(track,node)
     channel, = source
     rows = list(struct.iter_unpack('<8f',bytes.fromhex(channel['source_payload'])))
-    require(channel['source_flags']==0x01000000 and not channel['source_binding_flags'] and
+    flags=channel['source_flags']
+    require(flags in (0x01000000,0x01000101) and not channel['source_binding_flags'] and rows and
             all(not any(r[1:4]) and abs(1-sum(x*x for x in r[4:]))<.001 for r in rows)
-            and all(u[0]<v[0] for u,v in zip(rows,rows[1:])), 'Invalid lid rotation')
-    return [dict(property='quaternion', axis=0, before='clamp', after='clamp',
+            and all(u[0]<v[0] for u,v in zip(rows,rows[1:])), 'Invalid linear prop rotation')
+    # The canopy's idle sway (field 55) is independent of the parent
+    # kick marker. Keep its original periodic extrapolation on both sides.
+    policy='repeat' if flags==0x01000101 else 'clamp'
+    if policy=='repeat':
+        require(len(rows)>1 and rows[0][4:]==rows[-1][4:], 'Open periodic prop rotation')
+    return [dict(property='quaternion', axis=0, before=policy, after=policy,
                  interpolation='slerp-hermite',
                  keys=[dict(time=r[0],value=r[4:],incoming=1.,outgoing=1.) for r in rows])]
 
@@ -85,7 +112,10 @@ def road_kicks(disc):
         labels = map_nodes(unpack_asset(member(raw,3)),area,[])
         events.extend(prop_events(raw,area,labels,name))
     agents=list(kickable_agents(disc,index))
-    return kick_catalog(events,moves,obtained,full) + lines([f'RADIATA_KICK_RESPONSES_V1 {len(agents)}',*agents])
+    loops=[f"{e['map']} {e['event']} {first} {last} {int(initial)}"
+           for e in events if 'resume' in e for first,last,initial in [e['resume']]]
+    return kick_catalog(events,moves,obtained,full) + lines([f'RADIATA_KICK_RESPONSES_V1 {len(agents)}',*agents,
+                                                             f'RADIATA_PROP_LOOPS_V1 {len(loops)}',*loops])
 
 
 def kickable_agents(disc,index):
@@ -184,31 +214,52 @@ def invitation(disc):
 
 
 def road_knocks(disc):
-    from iso_scenes import FIELD_MAPS, WALKABLE_MAPS
+    from iso_scenes import FIELD_MAPS, WALKABLE_MAPS, REPORT_FIELDS
+    from iso_field_routes import report_rooms
     entries = []
     for area in sorted(WALKABLE_MAPS):
         raw = disc.resource(area+206)
         table, tasks = [unpack_asset(member(raw,i)) for i in (1,2)]
+        slots=members(tasks)
         count, start = struct.unpack_from('<II',table,8)
         for i in range(count):
             at = start+40*i
             dest, trigger, slot = struct.unpack_from('<HBB',table,at+36)
-            if not slot or (dest and area not in FIELD_MAPS) or any(table[at:at+36]):
+            if not slot or slot not in slots or (dest and area not in FIELD_MAPS) or any(table[at:at+36]):
                 continue
             by_pc = {pc:(op,f,w) for pc,op,f,_,w in commands(member(tasks,slot))}
             program = list(by_pc.values())
             knocks = [i for i,(op,f,w) in enumerate(program) if (op,f)==(0x23,2) and w[0]==1]
             if not knocks:
                 continue
+            if area in REPORT_FIELDS:
+                # An unused branch in a castle hinge still contains clip 7.
+                # Require its actual enable write before claiming the door.
+                op,mode,w=program[knocks[-1]-6]
+                if (op,mode)!=(16,0) or not w[0]>>16:
+                    continue
             # Conditional indoor dispatches have a separate occupancy guard.
             # They cannot be treated as unconditional exterior knocks.
             if not dest:
+                if area==13 and slot==1:
+                    # Two branches call the same *event*, not a locked-door
+                    # reply. Never bind it as a decorative knock.
+                    require(by_pc[0x430]==by_pc[0x45c]==(4,131,[0xff0064]) and
+                            (6,0,[810]) in [(o,f,w) for _,o,f,_,w in commands(member(tasks,100))],
+                            'Changed side-road door callback')
+                    continue
                 # No destination does not mean a decorative door. A callback
                 # clearing flag 99 skips the entire opening after Jack knocks.
                 op, mode, args = by_pc.get(0x38c, (None,None,[]))
+                # Castle tasks can use a different local latch from the RLF
+                # trigger. Resolve its matching set/reset rather than assuming
+                # the two numbers are the same (146:2 and 146:3).
+                reset=by_pc.get(0x394+16+4*0x90)
                 require((op,mode)==(4,131) and len(args)==1 and args[0]>>16==255
                         and by_pc.get(0x394)==(2,0,[0x1000090,99,0])
-                        and by_pc.get(0x394+16+4*0x90)==(16,0,[trigger]),
+                        and reset and reset[:2]==(16,0) and len(reset[2])==1
+                        and (reset[2]==[trigger] or (area in REPORT_FIELDS and
+                             (16,0,[65536|reset[2][0]]) in program)),
                         'Unexpected no-transfer door')
                 reply = [(o,f,w) for _,o,f,_,w in commands(member(tasks,args[0]&65535))]
                 require(reply==[(16,0,[99]),(0,0,[])], 'Conditional door requires a real dispatch')
@@ -235,4 +286,13 @@ def road_knocks(disc):
     out += [f'{tick} {bank} {cue} {gain} "knock"' for tick,bank,cue,gain in invite['impacts']]
     out.append(f'"{entry}" {invite["opening"]} {invite["contact"]} {invite["fade"]} '+
                ' '.join(map(str,invite['sound'])))
+    # Interior hinges share the ordinary Jack knock motion and impacts;
+    # a higher-priority warning bypasses this lower-priority entry task.
+    gestures, prompts = [], []
+    for area,points,_,doors,contacts_only in report_rooms(disc):
+        for key,(_,trigger,_,yaw) in phases(None,{str(area):{}},doors={area:doors},positions={area:points}):
+            require(key==(clip,blend), 'Unresolved hall knock motion')
+            gestures.append(f'{area} {trigger} {yaw:.9g}')
+        prompts.extend(f'{area} {trigger} {cue} {yaw:.9g} {half:.9g}' for trigger,cue,yaw,half in contacts_only)
+    out.extend([f'RADIATA_HALL_CONTACTS_V1 {len(gestures)} {len(prompts)}',*gestures,*prompts])
     return lines(out)

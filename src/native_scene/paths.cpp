@@ -16,9 +16,16 @@ void validatePath(std::span<const Key> keys,bool captureStart){
     if(captureStart!=(keys.front().time>0))throw std::runtime_error("Native path start/capture mismatch");
 }
 void solvePathTangents(std::vector<Key>& keys,PathTangents policy){
-    if(policy!=PathTangents::Stationary&&policy!=PathTangents::WeightedChord)
+    if(policy!=PathTangents::Stationary&&policy!=PathTangents::WeightedChord&&policy!=PathTangents::Linear)
         throw std::runtime_error("Unknown native path tangent policy");
     for(auto& k:keys)k.incoming=k.outgoing={};
+    if(policy==PathTangents::Linear){
+        // Equal derivatives at the ends of each Hermite segment reduce
+        // it to a straight interpolation, independent of key spacing.
+        for(size_t i=1;i<keys.size();++i)for(size_t axis=0;axis<3;++axis)
+            keys[i-1].outgoing[axis]=keys[i].incoming[axis]=keys[i].value[axis]-keys[i-1].value[axis];
+        return;
+    }
     if(policy==PathTangents::Stationary||keys.size()<3)return;
     for(size_t i=1;i+1<keys.size();++i){
         Vec3 before{},after{};float a=0,b=0;

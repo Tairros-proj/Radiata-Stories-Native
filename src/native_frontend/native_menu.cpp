@@ -105,62 +105,58 @@ NativeMenu::NativeMenu(const std::filesystem::path& definition,GameSettings sett
     open("settings");
 }
 namespace {
+constexpr size_t modsPerPage=6;
+constexpr uint32_t tabBase=100,prevBase=200,nextBase=300;
+constexpr const char* tabs[]{"settings","game","mods"};
 NativeMenuRow endRow(const std::string& help){
-    return {"End",help,"back","",{170,365,290,403}};
+    return {"Back",help,"back","",{475,386,588,423}};
 }
-void arrange(NativeMenuPage& page,float top,float spacing){
+void arrange(NativeMenuPage& page){
+    const float step=page.id=="mods"?33.f:40.f;
     for(size_t i=0;i<page.rows.size();++i){
-        auto& row=page.rows[i];
-        if(row.action=="start"||row.action=="back")continue;
-        const float y=top+spacing*float(i);
-        row.bounds={305,y,603,y+std::min(38.f,spacing-1)};
+        const float y=119+step*float(i);
+        page.rows[i].bounds={52,y,588,y+step-2};
     }
 }
-constexpr size_t modsPerPage=6;
 }
 void NativeMenu::addPcSettings(){
-    // Retain the extracted menus and artwork. PC pages are independent of
-    // disc revisions and never require a manual edit to Original/Config.
-    auto& root=pages.at("settings");
-    auto screen=std::find_if(root.rows.begin(),root.rows.end(),[](const auto& r){return r.action=="page"&&r.target=="screen";});
-    require(screen!=root.rows.end()&&root.rows.back().action=="start","Missing settings navigation");
-    *screen={"Graphics","","page","graphics"};
-    pages.erase("screen");
-    root.rows.insert(root.rows.end()-1,{"Mods","","page","mods"});
-    arrange(root,94,38);
-
-    auto group=[&](std::string id,std::string title,std::initializer_list<NativeMenuRow> rows){
+    // Keep the extracted option tables and the original preference IDs.
+    // These are the PC layout and labels, not edits to disc content.
+    auto options=[&](std::string id,std::initializer_list<std::string> items){
+        NativeMenuPage page{id,id,{}};
+        for(const auto& label:items)page.rows.push_back({label,"","set",id,{},int(page.rows.size())});
+        pages[id]=std::move(page);
+    };
+    options("fullscreen",{"Windowed","Borderless"});
+    options("resolution",{"Auto","1280 x 720","1920 x 1080","2560 x 1440","3840 x 2160"});
+    options("vsync",{"Off","On"});
+    options("antialiasing",{"Off","FXAA"});
+    auto group=[&](const std::string& id,const std::string& title,std::initializer_list<NativeMenuRow> rows){
         NativeMenuPage page{id,title,rows};
-        page.rows.push_back(endRow("Return to Settings Menu."));
-        arrange(page,120,48);
+        for(auto& row:page.rows){
+            const auto count=limits[GameSettings::field(row.target)];
+            const auto& choices=pages.at(row.target).rows;
+            require(choices.size()>=size_t(count),"Missing preference values");
+            for(int i=0;i<count;++i)
+                require(choices[i].action=="set"&&choices[i].target==row.target&&choices[i].value==i,"Invalid option order");
+            row.value=preferences.get(row.target);
+        }
+        arrange(page);
+        page.rows.push_back(endRow("Changes are saved automatically."));
         pages[id]=std::move(page);
     };
-    auto options=[&](std::string id,std::string title,std::string parent,std::initializer_list<std::pair<std::string,std::string>> items){
-        NativeMenuPage page{id,title,{}};
-        for(const auto& [label,help]:items)page.rows.push_back({label,help,"set",id,{},int(page.rows.size())});
-        page.rows.push_back(endRow("Return to "+parent+"."));
-        arrange(page,120,48);
-        pages[id]=std::move(page);
-    };
-    group("graphics","Graphics",{
-        {"Display Mode","Use a window or fill the monitor.","page","fullscreen"},
-        {"Resolution","The picture adapts to your window. Choose a limit for 3D rendering.","page","resolution"},
-        {"VSync","Match frame presentation to the display refresh.","page","vsync"},
-        {"Anti-Aliasing","Smooth jagged edges.","page","antialiasing"}});
-    options("fullscreen","Display Mode","Graphics",{
-        {"Windowed","Play in a resizable window."},
-        {"Borderless Fullscreen","Fill the monitor without changing its resolution."}});
-    options("resolution","Resolution","Graphics",{
-        {"Auto","Render at the size of the window."},
-        {"1280 x 720","Limit 3D rendering to 1280 x 720. Keep the window aspect ratio."},
-        {"1920 x 1080","Limit 3D rendering to 1920 x 1080. Keep the window aspect ratio."},
-        {"2560 x 1440","Limit 3D rendering to 2560 x 1440. Keep the window aspect ratio."},
-        {"3840 x 2160","Limit 3D rendering to 3840 x 2160. Keep the window aspect ratio."}});
-    options("vsync","VSync","Graphics",{
-        {"Off","Present frames without waiting for the display."},
-        {"On","Wait for the display refresh to reduce tearing."}});
-    options("antialiasing","Anti-Aliasing","Graphics",{
-        {"Off","Leave edges unfiltered."},{"FXAA","Smooth jagged edges with a fast image filter."}});
+    group("settings","Display",{
+        {"Display Mode","Choose a window or borderless fullscreen.","adjust","fullscreen"},
+        {"Render Size","Limit 3D resolution or match the window with Auto.","adjust","resolution"},
+        {"VSync","Match the display refresh rate to reduce tearing.","adjust","vsync"},
+        {"Anti-Aliasing","Use FXAA to smooth jagged edges in 3D scenes.","adjust","antialiasing"},
+        {"Textures","Custom replaces only artwork in your Custom folder.","adjust","textures"}});
+    group("game","Game & Sound",{
+        {"Sound","Choose audio output. Headphones use stereo.","adjust","sound"},
+        {"Dialogue","Play voices, show subtitles, or use both.","adjust","voices"},
+        {"Battle Camera","Homing follows the target in supported battles.","adjust","camera"},
+        {"Vibration","Preference only. Rumble is not available yet.","adjust","vibration"}});
+    pages.erase("screen");
     pages["mods"]={"mods","Mods",{}};
 }
 void NativeMenu::refreshMods(){
@@ -201,10 +197,10 @@ void NativeMenu::showMods(size_t index){
         page.rows.push_back({name.substr(0,name.size()-4),"Toggle a character mod. Changes apply when you return to the field.",
                              "mod",name,{},int(preferences.enabledMods.contains(name))});
     }
-    arrange(page,100,40);
-    if(index>0)page.rows.push_back({"Previous","Show the previous mods.","previous","",{305,358,451,399}});
-    if(index+1<count)page.rows.push_back({"Next","Show more mods.","next","",{470,358,601,399}});
-    page.rows.push_back(endRow(archives_.empty()?"No mods found. Put ZIP files in the Mods folder, then reopen this menu.":"Return to Settings Menu."));
+    arrange(page);
+    if(index>0)page.rows.push_back({"Previous","Show the previous mods.","previous","",{52,386,177,423}});
+    if(index+1<count)page.rows.push_back({"Next","Show more mods.","next","",{188,386,306,423}});
+    page.rows.push_back(endRow(archives_.empty()?"Put ZIP files in the Mods folder, then reopen this tab.":"Changes are saved automatically."));
 }
 void NativeMenu::enter(const std::string& id){require(pages.contains(id),"Unknown menu page");
     if(id=="mods")refreshMods();
@@ -212,29 +208,72 @@ void NativeMenu::enter(const std::string& id){require(pages.contains(id),"Unknow
     for(uint32_t i=0;i<page().rows.size();++i)if(selected(page().rows[i])){focus=i;break;}}
 void NativeMenu::open(const std::string& id){stack.clear();enter(id);}
 void NativeMenu::openSetting(const std::string& id){
-    open("settings");
-    for(uint32_t i=0;i<page().rows.size();++i){
-        const auto& row=page().rows[i];
-        if(row.action=="page"&&row.target==id){stack.emplace_back(current,i);enter(id);return;}
+    for(const auto* group:tabs){
+        if(id==group){open(id);return;}
+        const auto& rows=pages.at(group).rows;
+        for(uint32_t i=0;i<rows.size();++i){
+            if(rows[i].action=="adjust"&&rows[i].target==id){open(group);focus=i;return;}
+        }
     }
     throw std::runtime_error("Missing settings page: "+id);
 }
+bool NativeMenu::isSettings()const{return current=="settings"||current=="game"||current=="mods";}
+unsigned NativeMenu::tab()const{return current=="mods"?2:current=="game"?1:0;}
+void NativeMenu::switchTab(unsigned index){enter(tabs[index%tabCount]);}
+std::string NativeMenu::valueLabel(const NativeMenuRow& row)const{
+    if(row.action=="mod")return row.value?"On":"Off";
+    return pages.at(row.target).rows.at(preferences.get(row.target)).label;
+}
 bool NativeMenu::selected(const NativeMenuRow& row)const{return row.action=="set"&&preferences.get(row.target)==row.value;}
-void NativeMenu::layout(MenuPointer& pointer)const{std::vector<MenuItem> items;for(uint32_t i=0;i<page().rows.size();++i)items.push_back({i,page().rows[i].bounds,true});pointer.layout(generation,std::move(items),true,true);}
+void NativeMenu::layout(MenuPointer& pointer)const{
+    std::vector<MenuItem> items;
+    if(isSettings())for(unsigned i=0;i<tabCount;i++)items.push_back({tabBase+i,tabBounds(i),true});
+    for(uint32_t i=0;i<page().rows.size();++i){
+        const auto& row=page().rows[i];
+        items.push_back({i,row.bounds,true});
+        if(row.action=="adjust"){
+            items.push_back({prevBase+i,arrowBounds(row,false),true});
+            items.push_back({nextBase+i,arrowBounds(row,true),true});
+        }
+    }
+    pointer.layout(generation,std::move(items),true,true);
+}
 MenuResult NativeMenu::back(){MenuResult result;result.confirm=true;
     if(stack.empty())result.exit=MenuExit::Title;
     else{auto previous=stack.back();stack.pop_back();enter(previous.first);focus=previous.second;}return result;}
 MenuResult NativeMenu::input(uint32_t pressed,const MenuActions& mouse){
-    if((pressed&0x2000)||mouse.back)return back();
+    using namespace PadButton;
+    if((pressed&Circle)||mouse.back)return back();
+    const bool clickTab=mouse.activate&&*mouse.activate>=tabBase&&*mouse.activate<tabBase+tabCount;
+    if(isSettings()&&((pressed&(L1|R1|Select))||clickTab)){
+        switchTab(clickTab?*mouse.activate-tabBase:tab()+(pressed&L1?tabCount-1:1));
+        MenuResult result;result.move=true;return result;
+    }
     const auto before=focus;const auto count=uint32_t(page().rows.size());
-    if(mouse.focus&&*mouse.focus<count)focus=*mouse.focus;
+    auto decode=[&](uint32_t item){
+        if(item>=nextBase&&item<nextBase+count)return item-nextBase;
+        if(item>=prevBase&&item<prevBase+count)return item-prevBase;
+        return item;
+    };
+    if(mouse.focus&&decode(*mouse.focus)<count)focus=decode(*mouse.focus);
     if(mouse.steps)focus=uint32_t((int(focus)+mouse.steps%int(count)+int(count))%int(count));
-    if(pressed&(16|128))focus=(focus+count-1)%count;else if(pressed&(64|32))focus=(focus+1)%count;
-    const bool click=mouse.activate&&*mouse.activate<count;if(click)focus=*mouse.activate;
+    if(pressed&Up)focus=(focus+count-1)%count;else if(pressed&Down)focus=(focus+1)%count;
+    const bool click=mouse.activate&&decode(*mouse.activate)<count;if(click)focus=decode(*mouse.activate);
     MenuResult result;result.move=focus!=before;
-    if(!(pressed&(0x4000|8))&&!click)return result;
-    const auto row=page().rows[focus];result.confirm=true;
-    if(row.action=="page"){require(stack.size()<32,"Menu nesting limit exceeded");stack.emplace_back(current,focus);enter(row.target);}
+    const auto row=page().rows[focus];
+    const auto direction=pressed&(Left|Right);
+    const bool adjust=(row.action=="adjust"||row.action=="mod")&&
+        !(pressed&(Up|Down))&&(direction==Left||direction==Right);
+    if(!(pressed&Cross)&&!click&&!adjust)return result;
+    result.confirm=true;
+    if(row.action=="adjust"){
+        const auto limit=limits[GameSettings::field(row.target)];
+        const bool reverse=click?*mouse.activate==prevBase+focus:direction==Left;
+        const auto value=(preferences.get(row.target)+(reverse?limit-1:1))%limit;
+        result.changed=preferences.set(row.target,value);
+        pages.at(current).rows[focus].value=value;
+    }
+    else if(row.action=="page"){require(stack.size()<32,"Menu nesting limit exceeded");stack.emplace_back(current,focus);enter(row.target);}
     else if(row.action=="set")result.changed=preferences.set(row.target,row.value);
     else if(row.action=="mod"){
         if(row.value)preferences.enabledMods.erase(row.target);
@@ -246,7 +285,6 @@ MenuResult NativeMenu::input(uint32_t pressed,const MenuActions& mouse){
         focus=0;++generation;
     }
     else if(row.action=="back")return back();
-    else if(row.action=="start")result.exit=MenuExit::Start;
     else if(row.action=="title")result.exit=MenuExit::Title;
     return result;
 }
@@ -357,84 +395,98 @@ NativeMenuArtwork::NativeMenuArtwork(const std::filesystem::path& path,const gpu
     settingsShadow=textures.find("newgame/settings-shadow");
     require(bool(settingsPaper)==bool(settingsShadow),"Incomplete settings artwork");
 }
-std::vector<scene::CanvasSprite> NativeMenuArtwork::sprites(const NativeMenu& menu)const{
-    const auto& id=menu.page().id;
-    const bool settings=settingsPaper&&(id=="settings"||id=="graphics"||id=="mods"||menu.page().rows.front().action=="set");
+std::vector<scene::CanvasSprite> NativeMenuArtwork::sprites(const NativeMenu& menu,bool inField)const{
     std::vector<scene::CanvasSprite> out;
-    if(settings){
-        // 203:5:432. This illustration uses a 640x480 design canvas, unlike
-        // the 640x448 button hit boxes. Keep the two rotated paper halves
-        // independent so each can fade to its own edge color.
-        auto rect=[](float x,float y,float w,float h)->scene::Vec4{return {x/640,y/480,(x+w)/640,(y+h)/480};};
-        constexpr float w=128*2.68f,h=256*1.9f;
-        out.push_back({settingsPaper,rect(-19,482-h,w,h),{0,0,.5f,1},{140/128.f,140/128.f,140/128.f,1}});
-        out.back().rightTint=scene::Vec4{1,1,1,1};
-        out.push_back({settingsPaper,rect(661-w,-2,w,h),{.5f,0,1,1},{1,1,1,1}});
-        out.back().rightTint=scene::Vec4{1,115/128.f,100/128.f,1};
-        out.push_back({settingsShadow,rect(-80,-89,768,768),{.5f,0,1,1},{41/128.f,10/128.f,5/128.f,50/128.f}});
-        out.push_back({settingsShadow,rect(275,7,256*1.15f,96),{0,.625f,.5f,1},{51/128.f,10/128.f,0,20/128.f}});
-    }else out.push_back({paper,{0,0,1,1},{0,0,1,1},{1,1,1,1}});
-    const scene::Vec4 ink{.16f,.10f,.06f,1},selected{.07f,.035f,.01f,1};
-    // PAF 434: source text origins relative to the screen center. Keep the
-    // interactive rectangle as the anchor for alternate layouts/subpages.
-    auto anchor=[&](uint32_t i){
-        const auto& row=menu.page().rows[i];
-        if(settings&&(row.action=="start"||row.action=="back"))return std::array{170.f,385.f};
-        return std::array{row.bounds.left,row.bounds.top*480/448};
+    using Color=scene::Vec4;
+    constexpr Color ink{.19f,.105f,.065f,1},wine{.39f,.106f,.051f,1},ivory{1,.94f,.76f,1};
+    auto fill=[&](float l,float t,float r,float b,Color tint){
+        out.push_back({solid,box(l,t,r,b),{0,0,1,1},tint});
     };
-    auto authoredLabel=[&](const std::string& text,float x,float y,bool title,bool end,float width){
-        const uint32_t size=title?3686:2867; // Q12 .9 / .7, with double height
-        auto glyphs=font.typeset(text,size,2*size);
-        const float length=glyphs.empty()?0:glyphs.back().bounds[0]+glyphs.back().bounds[2];
-        const float scale=length>width?width/length:1.f;
-        for(auto& glyph:glyphs){
-            glyph.bounds[0]*=scale;glyph.bounds[2]*=scale;
-            glyph.bounds[1]=0;
-            glyph.bounds[3]*=(id=="settings"&&!title&&!end)?36.f/44:448.f/480;
-        }
-        const scene::Vec4 tint=title||end?scene::Vec4{20/128.f,12/128.f,7/128.f,1}
-                                          :scene::Vec4{30/128.f,22/128.f,17/128.f,1};
-        // Authored glyph cells are anchored at texel centers. Compensate
-        // for the half-open edges of native quads at this UI's 2:1 aspect.
-        font.appendPositioned(out,glyphs,x+1,(y+2)*448/480,tint);
-    };
-    // The settings labels use taller glyph cells than the help paragraphs.
-    // Leave horizontal advances and the interactive row bounds unchanged.
-    auto label=[&](const std::string& text,float left,float top,float scale,float width,scene::Vec4 tint){
-        const auto first=out.size();
-        font.append(out,text,left,top,scale,width,tint);
+    // Keep the native letter shapes, with one baseline and measured columns.
+    auto label=[&](const std::string& text,float x,float center,float size,float width,Color color,float align=0.f){
+        const size_t first=out.size();
+        font.append(out,text,0,0,1,8192,color);
+        if(out.size()==first)return;
+        const float length=out.back().bounds[2]*640-6;
+        const float sx=std::min(size,width/length),height=32*size*1.39f;
+        const float start=x-align*length*sx;
         for(auto i=first;i<out.size();++i){
-            auto& r=out[i].bounds;
-            const float extra=(r[3]-r[1])*.28f;
-            r[1]-=extra;r[3]+=extra;
+            auto& b=out[i].bounds;
+            const float left=start+b[0]*640*sx;
+            b=box(left,center-height*.51f,left+32*sx,center+height*.49f);
         }
     };
-    if(settings)authoredLabel(menu.page().title,291,46,true,false,325);
-    else label(menu.page().title,292,54,.87f,340,ink);
-    const auto& focus=menu.page().rows[menu.focused()];
-    if(focus.action=="mod"){
-        font.append(out,focus.description,35,112,.58f,220,ink);
-        font.append(out,font.archiveLabel(focus.target,770,.52f),35,218,.52f,220,ink);
-    }else if(id!="settings")font.append(out,focus.description,35,125,.62f,220,ink);
-    for(uint32_t i=0;i<menu.page().rows.size();++i){const auto& row=menu.page().rows[i];const auto& b=row.bounds;
-        if(row.action=="mod"){
-            label(font.archiveLabel(row.label,224,.59f),b.left,b.top+7,.59f,228,ink);
-            label(row.value?"On":"Off",b.right-48,b.top+7,.59f,55,row.value?scene::Vec4{.15f,.30f,.10f,1}:ink);
-        }else if(settings){
-            const auto [x,y]=anchor(i);
-            authoredLabel(row.label,x,y,false,row.action=="start"||row.action=="back",b.right-b.left-(row.action=="set"?28:0));
-        }else label(row.label,b.left,b.top+4,.77f,b.right-b.left,i==menu.focused()?selected:ink);
-        if(menu.selected(row))font.append(out,"*",b.right-18,b.top,.75f,20,ink);}
-    const auto& b=focus.bounds;
-    if(settings){
-        // 203:5:430, pivot at (141,146) in the 149x152 shadow crop.
-        // Track the actual focused button, including End and submenu rows.
-        constexpr float sx=2.7f,sy=sx*448/480;
-        const auto [left,top]=anchor(menu.focused());
-        const float x=left-141*sx,y=(top+40)*448/480-146*sy;
-        out.push_back({settingsShadow,box(x,y,x+149*sx,y+152*sy),{99/512.f,0,248/512.f,152/256.f},
-                       {41/128.f,10/128.f,5/128.f,70/128.f}});
-    }else out.push_back({feather,box(b.left-32,b.top+2,b.left-4,b.top+30),{0,0,.5f,.91f},{1,1,1,1}});
+    auto quill=[&](float x,float y,float w){
+        out.push_back({feather,box(x,y,x+w,y+w),{0,0,.5f,.91f},{1,1,1,1}});
+    };
+    const auto& focus=menu.page().rows.at(menu.focused());
+    if(!menu.isSettings()){
+        out.push_back({paper,{0,0,1,1},{0,0,1,1},{1,1,1,1}});
+        label(menu.page().title,292,70,.87f,325,ink);
+        font.append(out,focus.description,35,125,.62f,220,ink);
+        for(const auto& row:menu.page().rows){
+            const auto& b=row.bounds;
+            label(row.label,b.left,(b.top+b.bottom)*.5f,.77f,b.right-b.left,ink);
+        }
+        quill(focus.bounds.left-32,focus.bounds.top+2,28);
+        return out;
+    }
+    // The illustrated writing desk is still the original two-sheet spread.
+    if(settingsPaper){
+        out.push_back({settingsPaper,box(-19,-6,324,450),{0,0,.5f,1},{1,1,1,1}});
+        out.push_back({settingsPaper,box(318,-2,661,454),{.5f,0,1,1},{1,.97f,.91f,1}});
+        out.push_back({settingsShadow,box(-80,-83,688,634),{.5f,0,1,1},{.29f,.06f,.02f,.32f}});
+        out.push_back({settingsShadow,box(192,1,449,91),{0,.625f,.5f,1},{.29f,.06f,0,.15f}});
+    }else out.push_back({paper,{0,0,1,1},{0,0,1,1},{1,1,1,1}});
+    auto rule=[&](float l,float y,float r,float opacity){
+        fill(l,y,r,y+1,{.37f,.17f,.06f,opacity});
+        fill(l,y+1,r,y+2,{1,.88f,.57f,opacity*.65f});
+    };
+    label("Settings",320,42,1.02f,223,ink,.5f);
+    rule(62,44,213,.64f);rule(427,44,578,.64f);
+    quill(195,15,32);
+    constexpr const char* headings[]{"Display","Game & Sound","Mods"};
+    for(unsigned i=0;i<NativeMenu::tabCount;++i){
+        const auto b=menu.tabBounds(i);
+        const bool active=menu.tab()==i;
+        fill(b.left,b.top,b.right,b.bottom,active?Color{.31f,.09f,.046f,.89f}:Color{1,.90f,.66f,.36f});
+        if(active)fill(b.left,b.bottom-3,b.right,b.bottom,{.93f,.64f,.23f,1});
+        label(headings[i],(b.left+b.right)*.5f,90,.59f,158,active?ivory:ink,.5f);
+    }
+    if(menu.page().id=="mods"&&menu.page().rows.size()==1)
+        label("No mods found",320,216,.76f,420,ink,.5f);
+    for(uint32_t i=0;i<menu.page().rows.size();++i){
+        const auto& row=menu.page().rows[i];const auto& b=row.bounds;
+        const bool active=i==menu.focused(),mod=row.action=="mod";
+        const float y=(b.top+b.bottom)*.5f;
+        const Color tint=active?wine:ink;
+        fill(b.left,b.top,b.right,b.bottom,active?Color{1,.94f,.72f,.79f}:Color{1,.91f,.71f,.24f});
+        if(active){
+            fill(b.left,b.top,b.left+3,b.bottom,{.5f,.14f,.05f,.92f});
+            quill(b.left+7,y-12,24);
+        }
+        if(row.action=="adjust"||mod){
+            label(mod?font.archiveLabel(row.label,348,.56f):row.label,b.left+36,y,mod?.56f:.63f,mod?355.f:235.f,tint);
+            if(mod){
+                label(menu.valueLabel(row),538,y,.57f,76,row.value?Color{.15f,.31f,.12f,1}:tint,.5f);
+            }else{
+                for(bool next:{false,true}){
+                    const auto a=menu.arrowBounds(row,next);
+                    label(next?">":"<",(a.left+a.right)*.5f,y,.61f,22,wine,.5f);
+                }
+                label(menu.valueLabel(row),458,y,.60f,176,tint,.5f);
+            }
+        }else label(row.label,(b.left+b.right)*.5f+5,y,.56f,b.right-b.left-40,tint,.5f);
+    }
+    rule(52,325,588,.63f);
+    auto help=focus.description;
+    if(inField&&focus.target=="textures")help="Relaunch the game to use the selected textures.";
+    if(focus.action=="mod")help="Turn this mod on or off for the field.";
+    label(help,320,350,.50f,519,ink,.5f);
+    rule(52,375,588,.63f);
+    if(menu.page().id=="mods"&&menu.page().title!="Mods")
+        label(menu.page().title,385,403,.45f,132,ink,.5f);
+    else label("Q / E   or   L1 / R1    Change tab",57,403,.45f,395,ink);
     return out;
 }
 std::vector<scene::CanvasSprite> NativeMenuArtwork::choice(const std::array<std::string,2>& labels,unsigned selected)const{
@@ -446,6 +498,29 @@ std::vector<scene::CanvasSprite> NativeMenuArtwork::choice(const std::array<std:
         font.append(out,labels[i],r.left+36,r.top+8,.8f,r.right-r.left-36,{.23f,.16f,.08f,1});
         if(i==selected)out.push_back({feather,box(r.left,r.top+6,r.left+28,r.top+34),{0,0,.5f,.91f},{1,1,1,1}});
     }
+    return out;
+}
+std::vector<scene::CanvasSprite> NativeMenuArtwork::installation(unsigned verifiedPercent)const{
+    // The same parchment and quill used by title choices. This graphic
+    // never depends on the scene that is still being installed.
+    const scene::Vec4 ink{.23f,.16f,.08f,1},wine{.43f,.13f,.065f,1};
+    std::vector<scene::CanvasSprite> out{
+        {solid,{0,0,1,1},{0,0,1,1},{.036f,.022f,.016f,.84f},true},
+        {solid,box(146,149,506,307),{0,0,1,1},{0,0,0,.52f}},
+        {paper,box(140,143,500,301),{0,0,1,1},{.98f,.96f,.87f,1}},
+        {solid,box(182,228,458,233),{0,0,1,1},{.33f,.18f,.08f,.32f}}};
+    auto center=[&](const std::string& text,float top,float scale,scene::Vec4 color){
+        const auto first=out.size();
+        font.append(out,text,0,top,scale,640,color);
+        const float offset=.5f*(1-out.back().bounds[2]);
+        for(size_t i=first;i<out.size();++i){out[i].bounds[0]+=offset;out[i].bounds[2]+=offset;}
+    };
+    center("Preparing the next scene",178,.65f,ink);
+    const unsigned percent=std::min(verifiedPercent,100u);
+    const float end=182.f+2.76f*percent;
+    if(percent)out.push_back({solid,box(182,228,end,233),{0,0,1,1},wine});
+    out.push_back({feather,box(end-5,207,end+24,236),{0,0,.5f,.91f},{1,1,1,1}});
+    center("Game data   "+std::to_string(percent)+"%",245,.53f,ink);
     return out;
 }
 std::vector<scene::CanvasSprite> NativeMenuArtwork::confirmation(const CutsceneSkip& menu,std::string_view update)const{

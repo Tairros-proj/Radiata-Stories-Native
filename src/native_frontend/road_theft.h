@@ -46,5 +46,28 @@ public:
         for(auto id:p->second)if(items.stealable(id))pool.push_back(id);
         return pool.empty()?0:pool[rng.modulo(unsigned(pool.size()))];
     }
+    // Marked possessions are split into two pools. The fixed growth
+    // grants survive theft but are permanently removed on first victory;
+    // sales inventory, unmarked gear and ordinary items are never here.
+    template<class Grant>
+    void awardGrowth(unsigned actor,const HealingCatalog& items,FieldProgress& progress,Grant grant)const{
+        constexpr uint32_t spent=0x59070000u;
+        auto row=slots_.find(actor);
+        if(row==slots_.end()||progress.counters.contains(spent|actor))return;
+        bool awarded=false;
+        for(auto item:row->second)if(items.guaranteedDrop(item)){
+            grant(item,1u);
+            awarded=true;
+        }
+        if(awarded)progress.counters[spent|actor]=1;
+    }
+    // The final hostile's normal slot gets a separate luck contest.
+    // Unlike the ordinary monster rate, item revision scales only the
+    // first die. The party average excludes equipment and temporary buffs.
+    static bool normalDrop(unsigned averageLuck,unsigned statusLuck,unsigned revision,
+                           unsigned roll100,unsigned roll250){
+        const float scale=float(100+revision)/100.f;
+        return unsigned(float(averageLuck/8)+scale*float(roll100))>=statusLuck*2+roll250;
+    }
 };
 }

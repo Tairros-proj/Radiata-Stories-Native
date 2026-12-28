@@ -8,7 +8,7 @@ from pathlib import Path
 
 from export_native_event_dialogue import extract_beats
 from export_native_motion_requests import extract_spans
-from iso_dialogue import EVENTS, MISSION_FILES, event_commands, events, packet, trainee_commands
+from iso_dialogue import EVENTS, MISSION_FILES, event_commands, events, packet, scene_folder, trainee_commands
 from iso_source import Disc
 from native_dialogue_assets import alphabet
 from native_scene_assets import attribute_blocks, compile_scene, extract, require, u32, unpack
@@ -20,8 +20,10 @@ INTRO = 'Scenes/Intro/intro.rscene'
 CARD = 'Scripts/Title/card-choice.rscript'
 TITLE = {'Scripts/Title/title.rscript': 256, 'Scripts/Title/display-confirm.rscript': 257}
 FRAGMENTS = 'Scenes/Events/Opening/'
-SCENES = {f'Scenes/{name.capitalize()}/event.rscript': name for name in EVENTS}
+SCENES = {f'Scenes/{scene_folder(name)}/event.rscript': name for name in EVENTS}
 ESCORT_NOTICES = 'Config/escort-notices.txt'
+SUMMONS_NOTICES = 'Config/summons-notices.txt'
+ELF_NOTICES = 'Config/elfborder-notices.txt'
 ROAD_EVENTS = 'Config/escort-events.txt'
 ROAD_ENCOUNTERS = 'Config/escort-encounters.txt'
 ROAD_POPULATIONS = 'Config/escort-populations.txt'
@@ -33,6 +35,8 @@ def recipes():
     yield from TITLE
     yield from SCENES
     yield ESCORT_NOTICES
+    yield SUMMONS_NOTICES
+    yield ELF_NOTICES
     yield ROAD_EVENTS
     yield ROAD_ENCOUNTERS
     yield ROAD_POPULATIONS
@@ -118,7 +122,7 @@ def cast_bindings(disc, index, name, sources):
             w = c['operands']
             if c['opcode'] == 0x20 and len(w) == 4 and w[1] == 0x21:
                 loads.add((1 if w[0] == 9900 else w[0], w[2] & 255, w[3] & 65535))
-    maps, cast, _, _ = GROUPS[name.capitalize()]
+    maps, cast, _, _ = GROUPS[scene_folder(name)]
     models, motions, nodes = [], [], {}
     for bg in maps:
         data = unpack_asset(member(disc.resource(bg+206), 3))
@@ -238,7 +242,9 @@ def story_script(disc, index, group, letters, scratch, name):
 
     args = (*cast_bindings(disc, index, name, sources), dict(messages=pages))
     if name == 'opening':
+        from iso_field_routes import entry_holds
         compiler = EventCompiler(*args, {9900: 1})
+        compiler.entry_holds = entry_holds(disc,sources)
         compiler.qualified_banks = True
         program = opening(compiler, sources)
     elif name == 'precombat':
@@ -261,6 +267,30 @@ def story_script(disc, index, group, letters, scratch, name):
     else:
         raise ValueError(f'No native event linker for {name}')
     return compile_program(program)
+
+
+def summons_notices(disc, group, letters, component='summons'):
+    """Link window 20's actual requests, never the location label on window 5."""
+    import json
+    from iso_mission_script import mission_commands, party_windows
+    from native_dialogue_assets import decode
+    from native_dialogue_windows import roster_names
+    roster=roster_names(disc.resource(18),letters)
+    common=unpack_asset(member(disc.resource(204),7,member(disc.resource(5),1)))
+    dictionary=decode(common,letters)['messages']
+    requests=[]
+    for event in EVENTS[component]:
+        data=member(unpack_asset(member(group,event)),0)
+        rows=mission_commands(data,event,MISSION_FILES[component])
+        requests.extend(party_windows([(r['byte_offset'],r['opcode'],r['flags'],r['operands']) for r in rows]))
+    expected={'summons':[0x10002,0x10003],'elfborder':[0x10008]}
+    require(requests==expected[component], 'Unexpected party notice sequence')
+    lines=[f'RADIATA_NOTICES_V1 {len(requests)}']
+    for key in requests:
+        text,end=dictionary[45+(key>>16)]['tokens']
+        require(text['op']=='text' and end['op']=='end','Unknown summons party suffix')
+        lines.append(f'{key} 0 1 '+json.dumps(roster[key&65535]+text['text'],ensure_ascii=False))
+    return ('\n'.join(lines)+'\n').encode('utf8')
 
 
 def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
@@ -298,6 +328,10 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]):
         if ESCORT_NOTICES in wanted:
             from iso_mission_script import party_notices
             result[ESCORT_NOTICES] = party_notices(disc, group(MISSION_FILES['escort']), letters)
+        if SUMMONS_NOTICES in wanted:
+            result[SUMMONS_NOTICES] = summons_notices(disc,group(MISSION_FILES['summons']),letters)
+        if ELF_NOTICES in wanted:
+            result[ELF_NOTICES] = summons_notices(disc,group(MISSION_FILES['elfborder']),letters,'elfborder')
         if ROAD_EVENTS in wanted:
             from iso_mission_script import road_events
             result[ROAD_EVENTS] = road_events(disc)

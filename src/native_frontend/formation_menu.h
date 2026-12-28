@@ -4,6 +4,7 @@
 #include "gamepad.h"
 #include "native_menu.h"
 #include "party_forms.h"
+#include "road_conditions.h"
 #include <chrono>
 #include <memory>
 
@@ -102,6 +103,8 @@ class FormationMenu {
         std::ifstream friends(assets_.resolve("Config/field-friend-data.txt").path);
         std::ifstream hud(assets_.resolve("Config/roadbattle-hud.txt").path);
         PartyGrowth growth(hud);
+        std::ifstream data(assets_.resolve("Config/battle-conditions.txt").path);
+        const auto conditions=RoadConditions::load(data);
         unsigned n,m,id,num;
         std::string tag,line;
         check(bool(roster>>tag>>n)&&tag=="RADIATA_FIELD_ROSTER_V2"&&n&&n<=304);
@@ -128,8 +131,11 @@ class FormationMenu {
                 r.maxHp=std::min(9999u,r.maxHp+state.hp);
                 for(unsigned i=0;i<4;++i)r.stats[i]=std::min(999u,r.stats[i]+state.stats[i]);
             }
-            for(unsigned i=0;i<4;++i)r.stats[i]=std::min(999u,r.stats[i]+draft.progress.boost(id,i));
-            r.maxHp=std::min(9999u,r.maxHp+draft.progress.boost(id,4));
+            const auto personal=conditions.at(id).trained(draft.progress.counters,id);
+            const auto bonus=personal.statChange(draft.progress.clock[1]);
+            r.rank=personal.tier;
+            for(unsigned i=0;i<4;++i)r.stats[i]=std::min(999u,r.stats[i]+draft.progress.boost(id,i)+bonus[i]);
+            r.maxHp=std::min(9999u,r.maxHp+draft.progress.boost(id,4)+personal.delta(0x6c));
             r.hp=r.maxHp;
             if(auto it=draft.campaign.actors.find(id);it!=draft.campaign.actors.end()&&it->second.maxHp>0){
                 r.hp=it->second.hp;r.maxHp=it->second.maxHp;

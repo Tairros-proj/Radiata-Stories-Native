@@ -6,7 +6,7 @@ from export_native_field_mesh import export
 from field_event_reader import commands
 from iso_source import Disc
 from native_scene_assets import require
-from radiata_archive import member, unpack_asset
+from radiata_archive import member, members, unpack_asset
 
 
 TABLE = 'Config/escort-ladders.txt'
@@ -59,9 +59,12 @@ def bindings(disc):
         count, start = struct.unpack_from('<II', table, 8)
         require(table[:4] == b'RBAD' and start+40*count <= len(table), 'Invalid field route table')
         bank = unpack_asset(member(raw, 2))
+        slots = members(bank)
         for n in range(count):
             *condition, dest, trigger, task = struct.unpack_from('<9IHBB', table, start+40*n)
-            if not task:
+            # Some RLF contacts have no local EVD (248:3/4). They must
+            # not become climb requests by treating a contact ID as code.
+            if not task or task not in slots:
                 continue
             result = sequence([(o, f, w) for _, o, f, _, w in commands(member(bank, task))], dest)
             if not result:

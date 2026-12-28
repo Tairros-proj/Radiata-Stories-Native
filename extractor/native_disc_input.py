@@ -1,5 +1,6 @@
 """Normalize supported retail disc images for the existing random-access readers."""
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -16,7 +17,8 @@ def converter() -> Path:
     if getattr(sys, 'frozen', False):
         tool = Path(sys.executable).parent / 'bin/radiata_chd.exe'
     else:
-        tool = Path(__file__).resolve().parent / 'chd/dist/radiata_chd.exe'
+        default = Path(__file__).resolve().parents[1] / 'work/chd-portable/dist'
+        tool = Path(os.environ.get('RADIATA_CHD_DIST', default)) / 'radiata_chd.exe'
     if not tool.is_file():
         raise FileNotFoundError(f'Missing CHD decoder: {tool}. Restore the complete package or use an ISO.')
     return tool.resolve(strict=True)
@@ -39,8 +41,8 @@ def _check_chd(source):
 
 
 @contextmanager
-def verified_image(path, scratch_parent=None):
-    """Yield a verified ISO path valid only within this context. Never modify the input."""
+def verified_image(path, scratch_parent=None, *, background=False):
+    """Yield a verified ISO, using one decoder when overlapping the game."""
     source = Path(path).resolve(strict=True)
     if not source.is_file():
         raise ValueError('Choose a CHD or ISO file.')
@@ -55,7 +57,10 @@ def verified_image(path, scratch_parent=None):
             raise OSError('Not enough free space to unpack the CHD. Allow 8 GB for a full installation.')
         image = folder / 'disc.iso'
         print('Unpacking CHD to temporary storage. Your original file will not change.', flush=True)
-        result = subprocess.run([str(tool), str(source), str(image)], cwd=folder,
+        args = [str(tool)]
+        if background:
+            args.append('--single')
+        result = subprocess.run([*args, str(source), str(image)], cwd=folder,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode or not image.is_file() or image.stat().st_size != DISC_BYTES:
             raise ValueError(f'CHD conversion failed (exit {result.returncode}). Check your disc and free space.')

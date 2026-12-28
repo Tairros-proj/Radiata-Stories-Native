@@ -61,7 +61,9 @@ void FieldTalk::load(const AssetProfiles& profiles){
     for(uint32_t i=0;i<count;++i){
         uint32_t resident,hello,bye;
         check(bool(shops>>resident>>hello>>bye)&&next.residents_.contains(resident)&&bye&&hello!=bye
-              &&next.residents_.at(resident).actions[0].steps.front().notice==hello
+              // A first meeting may precede the actual shop invocation.
+              &&std::ranges::any_of(next.residents_.at(resident).actions[0].steps,
+                                    [hello](const Step& step){return step.notice==hello;})
               &&next.merchants_.emplace(std::make_pair(resident,hello),bye).second);
     }
     check(!(shops>>token));

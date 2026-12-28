@@ -5,6 +5,8 @@ console memory, sound processor, archive or save state is needed at runtime.
 The SEQ converter is deliberately bounded: uncharacterized commands fail closed.
 """
 import argparse
+import ctypes as ct
+import sys
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +16,37 @@ import wave
 import numpy as np
 from PIL import Image
 from extract_radiata_assets import decompress, fis
+
+
+def _audio_reader(path):
+    lib=ct.CDLL(str(path))
+    pcm=lib.radiata_adpcm_v1
+    size_ptr=ct.POINTER(ct.c_size_t)
+    pcm.argtypes=[ct.c_char_p,ct.c_size_t,ct.c_void_p,ct.c_size_t,size_ptr,size_ptr]
+    pcm.restype=ct.c_int
+    adsr=lib.radiata_envelope_v1
+    adsr.argtypes=[ct.POINTER(ct.c_int32),ct.c_int,ct.c_int,ct.c_void_p]
+    adsr.restype=ct.c_int
+    mix=getattr(lib,'radiata_mix_once_v1',None)
+    if mix:
+        mix.argtypes=[ct.c_void_p,ct.c_size_t,ct.c_void_p,ct.c_size_t,ct.c_int,
+                      ct.c_double,ct.c_double,ct.c_void_p,ct.c_size_t]
+        mix.restype=ct.c_int
+    return pcm,adsr,mix
+
+
+def _bundled_audio():
+    if getattr(sys,'frozen',False) and getattr(sys,'_MEIPASS',None):
+        path=Path(sys._MEIPASS)/'radiata_slz.dll'
+        if path.is_absolute() and path.is_file():
+            try:
+                return _audio_reader(path)
+            except (OSError, AttributeError):
+                pass
+    return None
+
+
+_native_audio=_bundled_audio()
 
 
 def require(value, message):
@@ -131,13 +164,17 @@ def sequence(bank, effect, *, direct=False, banked=False, loops=None, controls=N
             a=delay if command<128 and short else vlq() if command<128 else byte()
             b=byte()
             if command<128:
-                require(program is not None and a>0 and b>0, 'Unsupported note-off/tied note')
-                note=dict(track=track,tick=tick,duration=a,key=command,velocity=b,program=program)
-                if envelope_masks!=[0xffff,0xffff]:note['envelope_override']=[envelope_masks.copy(),envelope_values.copy()]
-                if port and glide:note['glide']=[previous_key,glide]
-                if send:note['reverb_send']=send # Retain routing metadata; export the dry signal.
-                previous_key=command
-                notes.append(note);last_note_end=max(last_note_end,tick+a)
+                # Long ambient gaps use a key-0, zero gate/velocity event
+                # carrying only a delta. It advances the sequencer clock
+                # without changing the previous note or triggering a voice.
+                if not (banked and not short and delay>0 and command==a==b==0):
+                    require(program is not None and a>0 and b>0, 'Unsupported note-off/tied note')
+                    note=dict(track=track,tick=tick,duration=a,key=command,velocity=b,program=program)
+                    if envelope_masks!=[0xffff,0xffff]:note['envelope_override']=[envelope_masks.copy(),envelope_values.copy()]
+                    if port and glide:note['glide']=[previous_key,glide]
+                    if send:note['reverb_send']=send # Retain routing metadata; export the dry signal.
+                    previous_key=command
+                    notes.append(note);last_note_end=max(last_note_end,tick+a)
             elif command==0xc0:
                 # Csm 0x2888..0x28cc retains the bank selector set by CC32.
                 require(a<128 and b<128,'Invalid instrument selector')
@@ -228,6 +265,22 @@ def sequence(bank, effect, *, direct=False, banked=False, loops=None, controls=N
 
 def adpcm(data, offset):
     """Decode a bounded mono PSX ADPCM sample into ordinary PCM and loop bounds."""
+    if _native_audio and isinstance(data,bytes) and 0<=offset<len(data):
+        # Avoid sizing each common-bank cue for the entire remaining bank.
+        available=len(data)-offset
+        maximum=min(available//16*28,48000*30)
+        cap=min(maximum,48000*4)
+        written=ct.c_size_t()
+        loop=ct.c_size_t()
+        while cap:
+            dest=np.empty(cap,dtype=np.float64)
+            status=_native_audio[0](data[offset:offset+(cap//28)*16],cap//28*16,
+                                    dest.ctypes.data,cap,ct.byref(written),ct.byref(loop))
+            if status==0:
+                return dest[:written.value],None if loop.value==ct.c_size_t(-1).value else loop.value
+            if cap==maximum:
+                break   # Reference path supplies the detailed diagnostic.
+            cap=maximum
     filters=((0,0),(60,0),(115,-52),(98,-55),(122,-60))
     values=[];history=[0,0];loop=None
     for at in range(offset,len(data)-15,16):
@@ -254,6 +307,15 @@ def envelope(adsr1,adsr2,hold,limit):
     sustain=((adsr2>>8)&31,~step if down else step,bool(adsr2&0x8000),down,0)
     release=(adsr2&31,-8,bool(adsr2&32),True,0)
     phases=(attack,decay,sustain,release);phase=0;level=0;counter=0;out=[]
+    if _native_audio and 0<limit<=1440000 and 0<=hold<2**31:
+        params=[]
+        for shift,step,exponential,down,target in phases:
+            params.extend((max(1,32768>>max(0,shift-11)),step*(1<<max(0,11-shift)),
+                           exponential,down,target))
+        dest=np.empty(limit,dtype=np.float64)
+        n=_native_audio[1]((ct.c_int32*20)(*params),hold,limit,dest.ctypes.data)
+        require(n>0, 'Unbounded effect envelope')
+        return dest[:n]
     for i in range(limit):
         if i==hold:phase=3;counter=0
         shift,step,exponential,down,target=phases[phase]
@@ -321,8 +383,29 @@ def control_track(note,z,pitch,controls,length,*,with_volume=False,ticks_per_sec
     return (*result, frames(volumes)) if with_volume else result
 
 
+def hold_sample_cycle(env, start, limit):
+    """Make the held part loop-safe without exceeding the amplitude budget."""
+    cycle=env[start:]
+    drift=np.ptp(cycle)
+    if drift<limit:
+        cycle[:]=cycle[0]
+        return
+    # Long, slowly decaying room beds can cross the budget at their far
+    # end (e.g. the 13.3 s stairwell sample). The midpoint minimizes the
+    # maximum absolute error. Ease the last few attack samples into that
+    # level, and continue to reject pronounced or modulated envelopes.
+    require(drift<2*limit and cycle[0]>0 and np.all(cycle[1:]<=cycle[:-1]),
+            'Uncharacterized evolving sustained envelope')
+    delta=drift/2
+    n=min(start,128)
+    if n:
+        ramp=env[start-n:start]
+        ramp-=np.minimum(ramp,np.arange(n)*(delta/n))
+    cycle[:]=cycle[0]-delta
+
+
 def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigger=False,layer=None,linked_bank=None,
-           stop_tick=None):
+           stop_tick=None,silent_speech=False):
     controls={} if controlled else None
     programs,samples=instruments(bank);loops=[];notes,ticks_per_second=sequence(bank,effect,direct=direct,banked=banked,loops=loops,controls=controls,layer=layer[0] if isinstance(layer,tuple) else layer,stop_tick=stop_tick)
     # The game's own pitch coefficients, not an equal-temperament guess. This
@@ -347,13 +430,19 @@ def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigge
     # loaded banks. Offsets belong to the bank owning that program.
     linked,linked_samples=instruments(linked_bank) if linked_bank is not None else ({},None)
     result=np.zeros((48000*budget,2),dtype=np.float64);end=0;sample_loop_start=None
+    decoded={}
     for note in notes:
         program=note['program']
         zones,source=(programs[program],samples) if program in programs else (linked.get(program,[]),linked_samples)
         selected=[z for z in zones if z['keys'][0]<=note['key']<=z['keys'][1] and z['velocities'][0]<=note['velocity']<=z['velocities'][1]]
         require(len(selected)==1, 'Uncharacterized layered/key-split instrument')
         z=selected[0];require(z['characterized'], 'Selected instrument modulation/flags are not characterized')
-        pcm,loop=adpcm(source,z['offset'])
+        sample=(id(source),z['offset'])
+        if sample not in decoded:
+            if len(decoded)>=8:
+                decoded.clear()
+            decoded[sample]=adpcm(source,z['offset'])
+        pcm,loop=decoded[sample]
         key=note['key']+z['transpose'];fine=z['fine'];key+=int(fine/64);fine=abs(fine)%64*(1 if fine>=0 else -1)
         require(1<=key<95, 'Pitch outside characterized range')
         step=pitch[key]+((pitch[key+1]-pitch[key])*fine//64 if fine>=0 else -((pitch[key]-pitch[key-1])*(-fine)//64))
@@ -378,8 +467,7 @@ def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigge
             # ADSR. Bound held-level error to <0.23% on split layers
             # (the 8.67s cave bed decays ~0.2%), <0.2% elsewhere;
             # faster envelopes must gain a native envelope owner, not be baked.
-            require(np.ptp(env[sample_loop_start:])<(1/450 if layer is not None else 1/512),'Uncharacterized evolving sustained envelope')
-            env[sample_loop_start:]=env[sample_loop_start]
+            hold_sample_cycle(env,sample_loop_start,1/450 if layer is not None else 1/512)
         track=(controls or {}).get(note['track'],[])
         pan,expression,volume=64,127,127
         if track or 'glide' in note:
@@ -387,20 +475,25 @@ def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigge
                     'Unsupported controller loop or glide tempo')
             positions,pan,expression,volume=control_track(note,z,pitch,track,len(env),with_volume=True,
                                                           ticks_per_second=ticks_per_second)
-        else:positions=np.arange(len(env))*step/4096
-        if loop is None:
-            env=env[positions<len(pcm)-1];positions=positions[:len(env)]
-            if track or 'glide' in note:pan,expression,volume=pan[:len(env)],expression[:len(env)],volume[:len(env)]
-        else:
-            positions=np.where(positions>=len(pcm),loop+(positions-loop)%(len(pcm)-loop),positions)
-        if sustained:
-            # Match the loop endpoints at the nearest whole output frame;
-            # avoid a fractional resampler phase discontinuity at the seam.
-            positions[sample_loop_start:]=loop+np.arange(loop_frames)*(len(pcm)-loop)/loop_frames
-        # Resample the decoded asset offline; runtime plays an ordinary WAV.
-        low=np.floor(positions).astype(int);high=low+1
-        high=np.where(high>=len(pcm),loop if loop is not None else len(pcm)-1,high)
-        mono=(pcm[low]*(1-(positions-low))+pcm[high]*(positions-low))*env
+        mix=_native_audio[2] if _native_audio and len(_native_audio)>2 else None
+        fast=(mix and loop is None and not track and 'glide' not in note and 0<step<=65535
+              and pcm.dtype==env.dtype==np.float64 and pcm.flags.c_contiguous and env.flags.c_contiguous)
+        if not fast:
+            if not track and 'glide' not in note:
+                positions=np.arange(len(env))*step/4096
+            if loop is None:
+                env=env[positions<len(pcm)-1];positions=positions[:len(env)]
+                if track or 'glide' in note:pan,expression,volume=pan[:len(env)],expression[:len(env)],volume[:len(env)]
+            else:
+                positions=np.where(positions>=len(pcm),loop+(positions-loop)%(len(pcm)-loop),positions)
+            if sustained:
+                # Match the loop endpoints at the nearest whole output frame;
+                # avoid a fractional resampler phase discontinuity at the seam.
+                positions[sample_loop_start:]=loop+np.arange(loop_frames)*(len(pcm)-loop)/loop_frames
+            # Resample the decoded asset offline; runtime plays an ordinary WAV.
+            low=np.floor(positions).astype(int);high=low+1
+            high=np.where(high>=len(pcm),loop if loop is not None else len(pcm)-1,high)
+            mono=(pcm[low]*(1-(positions-low))+pcm[high]*(positions-low))*env
         velocity=note['velocity'];curve=z['flags']&3
         if curve==1:velocity=velocity*(velocity+1)//128
         elif curve==2:velocity=velocity*(128-velocity)//128
@@ -410,10 +503,18 @@ def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigge
         gain=(gain*127*volume*expression)>>21;gain=(gain*127**2)>>14
         gains=np.stack([np.minimum(16383,(127-pan)*z['left']*gain//64)/16384,
                         np.minimum(16383,pan*z['right']*gain//64)/16384],axis=-1)
-        at=round(note['tick']/ticks_per_second*48000);last=at+len(mono)
-        require(last<=len(result), 'Effect exceeds export limit')
-        result[at:last]+=mono[:,None]*gains;end=max(end,last)
-        note.update(sample_offset=z['offset'],pitch_step=step,adsr=adsr,frames=len(mono))
+        at=round(note['tick']/ticks_per_second*48000)
+        if fast:
+            require(0<=at<=len(result),'Effect exceeds export limit')
+            frames=mix(pcm.ctypes.data,len(pcm),env.ctypes.data,len(env),step,
+                       gains[0],gains[1],result[at:].ctypes.data,len(result)-at)
+            require(frames>=0,'Effect exceeds export limit')
+        else:
+            frames=len(mono)
+            require(at+frames<=len(result), 'Effect exceeds export limit')
+            result[at:at+frames]+=mono[:,None]*gains
+        end=max(end,at+frames)
+        note.update(sample_offset=z['offset'],pitch_step=step,adsr=adsr,frames=frames)
     loop_start=None
     if sustained:
         onset=round(notes[0]['tick']/ticks_per_second*48000)
@@ -430,8 +531,16 @@ def render(bank,csm,effect,*,direct=False,banked=False,controlled=False,retrigge
         require(not loops and end>=800*stop_tick, 'Bounded cue ends before its stop')
         end=800*stop_tick
     pcm=np.clip(np.rint(result[:end]),-32768,32767).astype('<i2')
-    require(len(pcm)>0 and np.max(np.abs(pcm.astype(int)))>0, 'Silent effect export')
-    info=dict(id=effect,ticks_per_second=ticks_per_second,notes=notes,frames=len(pcm),peak=int(np.max(np.abs(pcm.astype(int)))))
+    peak=max(-int(pcm.min()),int(pcm.max())) if len(pcm) else 0
+    if silent_speech:
+        # Deliberate silent speech is not a failed mixer. Verify the
+        # decoded, pre-envelope waveform itself, not just its output gain.
+        require(direct and len(notes)==len(decoded)==1 and not loops and len(pcm)>0
+                and peak==0 and not np.any(next(iter(decoded.values()))[0]),
+                'Expected authored silent voice')
+    else:
+        require(peak>0, 'Silent effect export')
+    info=dict(id=effect,ticks_per_second=ticks_per_second,notes=notes,frames=len(pcm),peak=peak)
     if controls:info['controls']=controls
     if loop_start is not None:info['loop_start']=loop_start;info['source_loops']=loops
     if sustained:info['loop_policy']='held-source-sample; bounded stationary sustain level'
@@ -460,3 +569,8 @@ def export(extracted,output):
         scope='Original common cues 0/1/2, offline ADPCM/sequence/articulation conversion; linear asset resampling, no console reverb simulation. Other sequence commands fail closed.')
     (output/'provenance.json').write_text(json.dumps(report,indent=2)+'\n')
     return report
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--extracted',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
+    a=p.parse_args();print(json.dumps(export(a.extracted,a.output),indent=2))

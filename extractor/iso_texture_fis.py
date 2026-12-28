@@ -12,6 +12,37 @@ from PIL import Image
 
 from extract_radiata_assets import fis, palette_index
 
+_ALPHA_AUTHORED = [min(255, (a*255+64)//128) for a in range(256)]
+_ALPHA_PREVIEW = [min(255, 2*a) for a in range(256)]
+_CLUT8 = np.array([(i & ~24) | ((i & 8) << 1) | ((i & 16) >> 1)
+                   for i in range(256)], dtype=np.uint8)
+
+
+@lru_cache(maxsize=64)
+def _clut4(bank, size):
+    return np.array([palette_index(i, bank, size) for i in range(16)], dtype=np.uint8)
+
+
+def _colors(data, info, indices):
+    size = info['palette_bytes']
+    palette = np.frombuffer(data, dtype='<u4', offset=info['palette_offset'], count=size//4)
+    lut = _clut4(info['palette_bank'], size) if info['psm'] == 20 else _CLUT8
+    return palette[lut][indices].tobytes()
+
+
+def _linear(data, info):
+    """Use the same validated CLUT for linear icons and swizzled materials."""
+    start, size = info['image_offset'], info['image_bytes']
+    if info['psm'] == 0:
+        return data[start:start+size]
+    indices = np.frombuffer(data, dtype=np.uint8, count=size, offset=start)
+    if info['psm'] == 20:
+        pairs = np.empty((size, 2), dtype=np.uint8)
+        np.bitwise_and(indices, 15, out=pairs[:, 0])
+        np.right_shift(indices, 4, out=pairs[:, 1])
+        indices = pairs
+    return _colors(data, info, indices)
+
 
 def _address(bits, x, y, pitch):
     """Pixel addresses within 8 KiB pages (byte/nibble/word units)."""
@@ -72,13 +103,7 @@ def _packed(data, info):
     if bits == 32:
         return values[words].tobytes()
     indices = (values[words] >> shifts) & ((1 << bits)-1)
-    bank, size = info['palette_bank'], info['palette_bytes']
-    palette = np.frombuffer(data, dtype='<u4', offset=info['palette_offset'], count=size//4)
-    if bits == 4:
-        lut = [palette_index(i, bank, size) for i in range(16)]
-    else:
-        lut = [(i & ~24) | ((i & 8) << 1) | ((i & 16) >> 1) for i in range(256)]
-    return palette[lut][indices].tobytes()
+    return _colors(data, info, indices)
 
 
 def texture(data, palette=0, *, authored=True):
@@ -86,18 +111,19 @@ def texture(data, palette=0, *, authored=True):
     if info['swizzled']:
         pixels = _packed(data, info)
     else:
-        _, pixels = fis(data, palette_bank=palette)
+        pixels = _linear(data, info)
     image = Image.frombytes('RGBA', (info['width'], info['height']), pixels)
+    alpha = image.getchannel('A')
     if authored:
         # Some opaque CLUTs mark every entry 0xff (e.g. dwarf model 170).
         # Full coverage is unambiguous; still reject mixed high-alpha art
         # rather than silently clipping unknown blend encodings.
-        lo, hi = image.getchannel('A').getextrema()
+        lo, hi = alpha.getextrema()
         if lo == 255:
             return image
         if hi > 128:
             raise ValueError('Out-of-range authored alpha')
-        image.putalpha(image.getchannel('A').point(lambda a: (a*255+64)//128))
+        image.putalpha(alpha.point(_ALPHA_AUTHORED))
     else:
-        image.putalpha(image.getchannel('A').point(lambda a: min(255, 2*a)))
+        image.putalpha(alpha.point(_ALPHA_PREVIEW))
     return image

@@ -155,6 +155,21 @@ def battles(disc):
                 {412:[(1083,0)]*2,413:[(160,524288)],429:[(1149,256)]}[family],
                 'Unsupported mine formation')
         yield area, guard, setup, arena, enemies
+    from iso_mission_script import field_triggers
+    from iso_earth_story import _rows
+    area,contact,family,event,guard = next(field_triggers(disc,13))
+    require((contact,family,event,guard)==(869,501,6,245), 'Changed escort interception')
+    rows,_ = _script(disc,family,event)
+    setup, = [battle_setup(dict(opcode=o,flags=f,operands=w)) for _,o,f,_,w in rows if o==0x16]
+    cast = [battle_character(dict(opcode=o,flags=f,operands=w)) for _,o,f,_,w in rows if o==0x17]
+    scene, = [w[0] for _,o,f,_,w in rows if (o,f)==(0x40,1)]
+    arena, = [w[1] for _,o,f,_,w in _rows(disc,scene,0) if (o,f)==(0x4c,0) and w[0]==8]
+    require((scene,arena,setup['event_file'],setup['event_script'],setup['map'])==(41,58,501,7,65535)
+            and setup['finish_checks']==[dict(slot=0,preset=12,parameter=0)]
+            and [a['actor'] for a in cast if not a['team']]==list(range(9901,9906))
+            and [a['actor'] for a in cast if a['team']]==[202,210,211],
+            'Changed caravan battle setup')
+    yield area,guard,setup,arena,[a for a in cast if a['team']]
 
 
 def battle_table(disc):
@@ -217,6 +232,18 @@ def _windows(rows, layout, letters):
             yield pc, actor, run
 
 
+def _mine_sounds(rows):
+    from iso_field_shots import _audio
+    return dict(_audio((p,o,m,w) for p,o,m,_,w in rows if o in (0x74,0x75)))
+
+
+def shake_sounds(disc):
+    for family,event in ((412,1),(429,2)):
+        rows,_=_script(disc,family,event)
+        for _,bank,cue,*_ in _mine_sounds(rows).values():
+            yield bank,cue
+
+
 def _shots(disc):
     """Lower cut-local EVD commands against the same RMF boundaries as append_jobs.
 
@@ -225,6 +252,7 @@ def _shots(disc):
     Tick offsets before and after wait-for-dialogue are separate clocks.
     """
     from iso_earth_story import _float
+    from iso_field_shots import camera_vibration
     import iso_scenes as sc
     from iso_scripts import node_bindings
     from native_dialogue_assets import alphabet
@@ -235,6 +263,7 @@ def _shots(disc):
     rigs=dict(sc.EARTH_PROPS)
     for (family,event),base in table.items():
         rows,layout=_script(disc,family,event)
+        sounds=_mine_sounds(rows) if (family,event) in ((412,1),(429,2)) else {}
         direct={pc:(key,params) for pc,key,params in _direct(rows)}
         pages=[pc for pc,_,_ in _windows(rows,layout,letters)]
         data={pc:(op,mode,w) for pc,op,mode,_,w in rows}
@@ -255,12 +284,12 @@ def _shots(disc):
             begin=last
             end=pc
             if (family,event)==(412,1):
-                # The first gallery walk has finished. Jack's startled
-                # gesture and its two successors run before the ambush.
-                begin=0xa6f
-                lead=delay(0xae8)
+                # Start at the gallery cut. The quiet hold, impact and three
+                # looks precede the second tremor and Jack's gesture queue.
+                begin=0x973
+                lead=sum(delay(n) for n in (0x990,0x9dc,0x9ec,0xa14,0xa3c,0xa64,0xae8))
                 require(data[pc+8]==(3,0,[4]),'Missing ambush dialogue wait')
-                end=0xcb8
+                end=0xcc4
                 tail=delay(0xc40)+delay(0xcac)
             elif (family,event,pc)==(413,2,0x624):
                 lead=sum(delay(n) for n in (0x5dc,0x5fc,0x618))
@@ -270,6 +299,8 @@ def _shots(disc):
                 # or the development warp. Show the new framing on reveal.
                 begin=0x880
                 lead=delay(0x9b4)
+                require(data[pc+8]==(3,0,[4]) and data[pc+16]==(0x58,3,[]),'Changed cell vibration release')
+                end=pc+20
             elif (family,event,pc)==(429,3,0x55c):
                 # Reveal and mount the ore *during* the first window.
                 end=0x614
@@ -319,6 +350,18 @@ def _shots(disc):
                     continue
                 def emit(kind,*args):
                     actions.append([elapsed if at<=pc or not tail else -elapsed-1,kind,*args])
+                if o in (0x57,0x58):
+                    # A clear immediately after WaitText is a close command
+                    # even when the battle begins on the same tick.
+                    actions.append([elapsed if at<=pc else -elapsed-1,*camera_vibration(o,f,w)])
+                    continue
+                if at in sounds:
+                    emit(*sounds[at])
+                    continue
+                if o==0x2d and w[:2]==[1,0x102d8]:
+                    require(f==1 and len(w)==6 and w[2:4]==[0,0],'Unrecognized scripted head turn')
+                    emit('head',w[0],*map(_float,w[4:]))
+                    continue
                 if (o,f)==(3,0) and w[0]==0x10006:
                     actions.append([max(elapsed,lead),'wait',w[1]])
                 if (o,f)==(0x56,0x10):
@@ -379,9 +422,9 @@ def _shots(disc):
             last=pc
 
 
-def shot_table(disc):
+def shot_table(disc, extra=()):
     from iso_field_shots import shots,meeting_shots
-    scenes=[*_shots(disc),*shots(disc),*meeting_shots(disc)]
+    scenes=[*_shots(disc),*shots(disc),*meeting_shots(disc),*extra]
     yield f'RADIATA_FIELD_SHOTS_V1 {len(scenes)}'
     for cue,lead,release,tail,actions in scenes:
         yield f'{cue} {lead} {release} {tail} {len(actions)}'
@@ -470,6 +513,8 @@ def append_jobs(disc, letters, names, bind, branch, stages):
 
     for area, guard, setup, _, _ in battles(disc):
         family=setup['event_file']
+        if family==501:
+            continue  # The caravan uses a field contact and a voiced continuation.
         _, source, event=_dispatch(disc,area,0xb0 if family==429 else 0x1c)
         require((family,event,setup['event_script']) in ((412,1,2),(413,2,3),(429,2,3))
                 and source==family, 'Unknown mine job continuation')

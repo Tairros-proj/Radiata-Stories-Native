@@ -33,13 +33,21 @@ EVENTS = {
     "escort": (1,),
     "arrival": (2,),
     "gate": (3,),
+    "summons": (1, 2),
+    "helencia": (3, 4),
+    "elfborder": (5,),
 }
-MISSION_FILES = {"departure": 500, "escort": 501, "arrival": 501, "gate": 501}
+MISSION_FILES = {"departure": 500, "escort": 501, "arrival": 501, "gate": 501,
+                 "summons": 502, "helencia": 502, "elfborder": 502}
 FONT = "Config/dialogue-font.txt"
 FIELD_PORTRAITS = "Config/field-portraits.txt"
 SYMBOL_ATLAS = "Textures/UI/Dialogue/field-symbols.png"
 FIELD = ("Config/trainee-notices.txt", "Config/field-lines.txt", "Config/field-pages.txt",
          "Config/field-pages.rdialogue", "Config/field-pages.rlayout", "Config/field-pages.rtiming")
+
+
+def scene_folder(component):
+    return "ElfBorder" if component.casefold()=="elfborder" else component.capitalize()
 
 
 def story_paths(component):
@@ -85,13 +93,17 @@ def field_portraits(disc):
     represented by a resident slot in the active map's schedule.
     """
     from extract_radiata_resources import character_resource_id
-    from iso_scenes import EARTH_CAST, EARTH_SPEAKERS, ROAD_RESIDENTS, ROAD_ROSTER
+    from iso_scenes import EARTH_CAST, EARTH_SPEAKERS, REPORT_SPEAKERS, ROAD_RESIDENTS, ROAD_ROSTER, SUMMONS_SPEAKERS
     from native_actor_assets import character_component
     index = disc.resource(5)
-    cast = sorted(set(ROAD_ROSTER + ROAD_RESIDENTS + EARTH_CAST + EARTH_SPEAKERS))
+    cast = sorted(set(ROAD_ROSTER + ROAD_RESIDENTS + EARTH_CAST + EARTH_SPEAKERS + REPORT_SPEAKERS +
+                      SUMMONS_SPEAKERS + [(93,3),(96,3),(270,1),(271,1)]))
     rows = [f"RADIATA_FIELD_PORTRAITS_V1 {len(cast)}"]
     for actor, model in cast:
-        component = character_component(disc.resource(character_resource_id(actor)), index, actor, 0, model)
+        # The EVD instance owns its animated rig. All instances of one
+        # character read the same underlying RCAD for a given model.
+        identity = actor & 65535
+        component = character_component(disc.resource(character_resource_id(identity)), index, identity, 0, model)
         rcad = unpack_asset(member(component, 0))
         require(rcad[:4] == b"RCAD" and len(rcad) >= 0x24, "Missing portrait RCAD")
         x, y, z = struct.unpack_from("<3f", rcad, 0x18)
@@ -170,9 +182,45 @@ def trainee_commands(data):
 def packet(group, event, letters):
     raw = unpack_asset(member(group, event))
     rmf = member(raw, 1)
-    source = decode(rmf, letters, buttons=(4,) if event == 18 else ())
+    local = None
+    if len(rmf)>=24 and struct.unpack_from('<I',rmf,8)[0]:
+        # Recognize the original tile and its advance with the same
+        # byte-exact symbol registry used by field dialogue. Keep the
+        # packet table intact and bound decoding to the RMF message end.
+        from field_event_reader import symbols
+        glyph_bytes,end=struct.unpack_from('<II',rmf,8)
+        local={i:label for i,label,_,_ in symbols(rmf)}
+        require(glyph_bytes==len(local)*512 and all(ch in ('\u2014','\u266a') for ch in local.values()),
+                'Unknown event-local glyph')
+        payload=bytearray(rmf[:end])
+        struct.pack_into('<I',payload,8,0)
+        struct.pack_into('<I',payload,20,end)
+        rmf=bytes(payload)
+    source = decode(rmf, letters, local_glyphs=local, buttons=(4,) if event == 18 else ())
     require(not source["unresolved"], "Unresolved event dialogue controls")
     return member(raw, 0), source["messages"]
+
+
+def complete_voice_banks(messages, offset, local):
+    """Link dormant packets without adding playback requests.
+
+    A run of consecutive clip indices within an RMF bank can include
+    unrequested alternatives. Resolve only unambiguous continuations;
+    a reset to clip 1 must have an explicit namespace from the EVD.
+    """
+    keys = set(local.values())
+    prior = None
+    for m in messages:
+        page = m['id'] - offset
+        clips = [t['clip'] for t in m['tokens'] if t['op']=='voice']
+        if len(keys)==1:
+            local.setdefault(page,next(iter(keys)))
+        elif page not in local and len(clips)==1 and prior:
+            prev,clip=prior
+            require(prev+1==page and clips[0]==clip+1 and prev in local,
+                    'Unresolved dormant voice group')
+            local[page]=local[prev]
+        prior=(page,clips[0]) if len(clips)==1 else None
 
 
 def link(component, group, letters):
@@ -215,11 +263,8 @@ def link(component, group, letters):
             if component in MISSION_FILES:
                 # Some packets are never requested on the non-debug path
                 # (e.g. 500/8 page 24). Retain their IDs without scheduling
-                # them. A missing bank is safe only in a single-bank event.
-                keys = set(local.values())
-                if len(keys) == 1:
-                    for m in messages:
-                        local.setdefault(m["id"] - offset, next(iter(keys)))
+                # them, including unused alternatives in a multi-bank event.
+                complete_voice_banks(messages, offset, local)
             bases.update({k + offset: base for k, base in local.items()})
     bank = dict(format="radiata.native-dialogue.v1", messages=pages, unresolved=[])
     if component in ("opening", "precombat"):
@@ -264,7 +309,7 @@ def voice_records(component, sound, voiced):
             event, local = divmod(clip, 100)
             folder = "opening" if event == 1 else f"Opening/event-{event:03d}"
         else:
-            folder, local = component.capitalize(), clip
+            folder, local = scene_folder(component), clip
         logical = voice_path(key) if (channel, key) in field else f"Audio/Voice/{folder}/line-{local:03d}.wav"
         require(media_recipe(logical) == ("keyed", 180, key, 0, True), "Voice path and sound key disagree")
         chunk = sound.keyed(180, key)
@@ -395,7 +440,7 @@ def generate(iso: Path, output: Path, scratch: Path, wanted: set[str]) -> None:
     result = {FONT: font}
     if FIELD_PORTRAITS in wanted:
         result[FIELD_PORTRAITS] = field_portraits(disc)
-    if SYMBOL_ATLAS in wanted or wanted.intersection(FIELD):
+    if SYMBOL_ATLAS in wanted or wanted.intersection(FIELD) or wanted.intersection(story_paths("elfborder")):
         symbols = tuple(field_symbols(disc))
         advances.update({cp: width for cp, _, width in symbols})
         if SYMBOL_ATLAS in wanted:

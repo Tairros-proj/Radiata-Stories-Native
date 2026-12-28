@@ -29,6 +29,8 @@ class RoadGeometry {
         float burstRadius=0;
     };
     std::map<std::pair<unsigned,unsigned>,FlightRule> flights_;
+    struct ShotPose { Point offset{}; float roll{}; };
+    std::map<std::pair<unsigned,unsigned>,std::map<unsigned,ShotPose>> volleys_;
     struct Move {
         scene::CombatApproachSpec approach;
         float radius=0;
@@ -150,7 +152,29 @@ class RoadGeometry {
                 check(actor.moves.emplace(action.id,move).second);
             }
         }
-        if(!prior)readFlights(input);
+        if(!prior){
+            readFlights(input);
+            if(input>>magic){
+                unsigned sets;
+                check(magic=="RADIATA_FIELD_VOLLEYS_V1"&&bool(input>>sets)&&sets&&sets<=flights_.size());
+                while(sets--){
+                    unsigned actor,clip,n;
+                    check(bool(input>>actor>>clip>>n)&&n>=2&&n<=16);
+                    const auto key=std::pair{actor,clip};
+                    auto rule=flights_.find(key);
+                    check(rule!=flights_.end()&&rule->second.kind==1&&rule->second.offset==Point{}&&!volleys_.contains(key));
+                    auto& schedule=volleys_[key];
+                    while(n--){
+                        unsigned frame;
+                        ShotPose pose;
+                        check(bool(input>>frame)&&frame<65536&&(schedule.empty()||schedule.rbegin()->first<frame));
+                        for(auto& v:pose.offset)check(bool(input>>v)&&std::abs(v)<=10000);
+                        check(bool(input>>pose.roll)&&std::abs(pose.roll)<=6.284f);
+                        schedule.emplace(frame,pose);
+                    }
+                }
+            }
+        }
         check(prior+boundCount==support_.size()&&!(input>>magic));
     }
     static scene::CombatTargetPosition point(const scene::Vec3& p){return {p[0],p[1],p[2]};}
@@ -203,13 +227,15 @@ public:
     // Sample the decision pose before changing the actor's action. Kind 0
     // uses BOTH posed surface projections; kind 1 needs only the receiver.
     // nullopt is an unbound model/special action, never an authored miss.
-    std::optional<bool> inRange(const scene::Frame& pose,unsigned attacker,unsigned target,unsigned clip){
+    std::optional<bool> inRange(const scene::Frame& pose,unsigned attacker,unsigned target,unsigned clip,
+                                Point* receiver=nullptr){
         const auto* move=find(attacker,clip);
         if(!move||!bound(attacker)||!bound(target)||move->approach.kind>1)return {};
         const auto& source=actors_.at(attacker);
         const auto& root=pose.nodes.at(*source.node).world;
         const scene::Vec3 center{root[12],root[13],root[14]};
         const auto goal=support_.query(pose,target,32,center);
+        if(receiver)*receiver=goal.point;
         scene::CombatApproachGeometry geometry{point(center),point(goal.point),{},{}};
         if(!move->approach.kind){
             if(!(source.mask&4))return {};
@@ -253,14 +279,22 @@ public:
         // CombatEffects adds the origin offset itself. A detonated child
         // instead starts at its parent's actual world-space origin.
         Point position{},burstOrigin{};
-        float yaw=0;
+        float yaw=0,roll=0;
         FlightRule rule;
         Point origin{};
         float floor=0,vertical=0,speed=0,time=0,distance=0,elevation=0;
         unsigned burstAge=0;
     };
-    Flight launch(unsigned key,unsigned clip,Point root,float yaw,Point target={})const{
+    Flight launch(unsigned key,unsigned clip,Point root,float yaw,Point target={},unsigned frame=0)const{
         Flight flight;
+        if(auto it=volleys_.find({key&65535,clip});it!=volleys_.end()){
+            const auto shot=it->second.find(frame);
+            check(shot!=it->second.end());
+            const auto& p=shot->second.offset;
+            const float c=std::cos(yaw),s=std::sin(yaw);
+            root={root[0]+c*p[0]+s*p[2],root[1]+p[1],root[2]+c*p[2]-s*p[0]};
+            flight.roll=shot->second.roll;
+        }
         flight.position=root;flight.yaw=yaw;
         const auto rule=flights_.find({key&65535,clip});
         check(rule!=flights_.end());
@@ -344,7 +378,11 @@ public:
         const float c=std::cos(f.yaw),s=std::sin(f.yaw);
         return receives(pose,target,[&](const Point& q,float radius){
             const float x=q[0]-p[0],z=q[2]-p[2];
-            const Point local{c*x-s*z,q[1]-p[1],s*x+c*z};
+            Point local{c*x-s*z,q[1]-p[1],s*x+c*z};
+            if(f.roll&&!f.burst){
+                const float cr=std::cos(f.roll),sr=std::sin(f.roll);
+                local={cr*local[0]+sr*local[1],cr*local[1]-sr*local[0],local[2]};
+            }
             const bool sphere=f.burst||r.sphere;
             if(sphere)radius+=f.burst?r.burstRadius:r.extents[0];
             float d=0;

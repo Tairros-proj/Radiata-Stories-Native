@@ -151,7 +151,10 @@ def blasts(src):
                 if r.get('combat',{}).get('kind')=='volty_damage':
                     require(w[1:]==[9955,9956] and w[0]>>24==7,'Unexpected damage target')
                     param=action['parameters'][w[0]&255]
-                    hits.append([at,w[0]&255,param['parameter_u8_0f'],param['parameter_float_14'],param['parameter_u16_18']])
+                    # Reaction policy belongs to this APC parameter, not
+                    # to the cutaway or its final camera frame.
+                    hits.append([at,w[0]&255,param['parameter_u8_0f'],param['parameter_float_14'],
+                                 param['parameter_u16_18'],param['flags_02']])
                 if r['opcode']==0x75 and at is not None and at>=0:
                     # Attached and unpositioned one-shots share the same
                     # low-word gain. Preserve the source selector; 0x0f and
@@ -165,7 +168,7 @@ def blasts(src):
             duration=_duration(bank,1)
             require(hits and all(0<=h[0]<duration for h in hits),'Missing Volty hits')
             rows.append(([a,m,s,duration,target[2],_quote(path),len(hits),len(sounds)],*hits,*sounds,*_curves(ev[index:])))
-    return [f'RADIATA_ALLY_VOLTY_V2 {len(rows)}',*(' '.join(map(str,r)) for event in rows for r in event)]
+    return [f'RADIATA_ALLY_VOLTY_V3 {len(rows)}',*(' '.join(map(str,r)) for event in rows for r in event)]
 
 
 def generate(iso,output,scratch,wanted):

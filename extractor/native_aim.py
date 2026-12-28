@@ -66,7 +66,7 @@ def command(c,actors,looks):
         # lifted actor's nonzero pitch and roll; never reduce it to yaw only.
         angles=[number(w) for w in words[5:8]];angles[2]=-angles[2]
         return dict(op='rotation',name=actors[actor],integers=[],numbers=angles)
-    require(policy&0xffff in (0x2c8,0x2d8,0x2df,0x2d1,0x248,0x258,0x298,0x211,0x21f) and axes<=3,'Unsupported head policy')
+    require(policy&0xffff in (0x2c8,0x2d8,0x2df,0x2d1,0x248,0x258,0x298,0x211,0x21f,0x25f,0x2cf) and axes<=3,'Unsupported head policy')
     n=2;offsets=[0.,0.];target='';angles=[0.,0.]
     for axis in range(2):
         if axes&(1<<axis):require(n<len(words),'Truncated head offset');offsets[axis]=number(words[n]);n+=1

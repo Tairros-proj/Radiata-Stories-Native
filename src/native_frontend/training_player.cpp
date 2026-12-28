@@ -123,6 +123,7 @@ void TrainingPlayer::motion(int i,const std::string& key,bool loop,bool restart)
     auto& b=bodies_.at(i);
     if(!restart&&key==b.motion)return;
     scene::MotionRequest req;req.blend=b.motion.empty()?0.f:4.f;req.repeats=loop?-1:0;
+    req.rootTranslation=!i&&!loop&&key.ends_with("/10")&&anim_.hasMotionTravel(key);
     anim_.requestMotion(double(tick_),key,req);b.motion=key;b.clipId=0;
 }
 void TrainingPlayer::clip(int i,int id,bool loop,bool restart){
@@ -181,7 +182,8 @@ void TrainingPlayer::apply(const Instruction& cmd){
     case Op::Return:
         misses_=0;goal_=1;carrying_=false;reset(3,0);break;
     case Op::Practice:
-        guard_=locked_=false;charge_=lastTap_=backstep_=delay_=hits_=counter_=0;
+        guard_=locked_=counterStrike_=false;charge_=delay_=hits_=counter_=0;
+        backstep_={};
         effort_=0;previousStick_={};counterSafe_=flash_=0;shake_=0;
         goal_=bodies_[2].visible?2:1;
         if(session_.exercise()==Exercise::Order)goal_=c;
@@ -300,13 +302,20 @@ void TrainingPlayer::practice(BattleInputFrame input){
     const auto move=input.movement;
     const float magnitude=std::min(1.f,std::hypot(move.x,move.y));
     const float yaw=orbit_+std::atan2(move.x,-move.y);
-    if(lastTap_)--lastTap_;
-    if((input.pressed&Cross)&&!p.swing){
-        if(lastTap_)backstep_=12;
-        lastTap_=14;
+    if(p.clipId==10){
+        const auto next=anim_.localPosition(p.node,double(tick_));
+        const float travel=range(p.pos,next);
+        if(travel>0)step(p,angle(p.pos,next),travel);
+        if(anim_.motionComplete(p.node,double(tick_)))clip(0,1);
     }
-    guard_=defend&&!p.swing&&!backstep_&&bool(input.held&Cross);
-    if(!p.swing&&!command_.pending()&&!counter_&&magnitude>.2f&&!guard_&&!locked_){
+    if(backstep_.advance(input)&&!p.swing&&p.clipId!=10){
+        command_.clear();
+        p.yaw=angle(p.pos,bodies_[goal_].pos);
+        clip(0,10,false,true);
+    }
+    const bool stepping=p.clipId==10;
+    guard_=defend&&!p.swing&&!stepping&&bool(input.held&Cross);
+    if(!stepping&&!p.swing&&!command_.pending()&&!counter_&&magnitude>.2f&&!guard_&&!locked_){
         float score=10;
         for(int i=1;i<4;++i)if(bodies_[i].visible&&(kind!=Exercise::Order||i!=1)){
             float rating=std::abs(turn(yaw,angle(p.pos,bodies_[i].pos)))+range(p.pos,bodies_[i].pos)*.00035f;
@@ -315,17 +324,18 @@ void TrainingPlayer::practice(BattleInputFrame input){
     }
     auto& target=bodies_[goal_];
     auto face=[&](Body& a,Body& b){a.yaw=angle(a.pos,b.pos);};
-    if(guard_&&!counter_)command_.clear();
+    if(stepping||(guard_&&!counter_))command_.clear();
     else command_.submit(input,p.swing!=0,chain_.accepts(p.swing,p.age),p.stats.volty.meter);
-    if(!p.swing){
-        if(backstep_){
-            clip(0,4);step(p,p.yaw,-6);--backstep_;
-        }else if(command_.pending()&&(!guard_||counter_)){
+    if(!p.swing&&!stepping){
+        if(command_.pending()&&(!guard_||counter_)){
             const auto gap=range(p.pos,target.pos);
             if(gap>110){
                 face(p,target);step(p,p.yaw,std::min(5.7f,gap-105));clip(0,4);
             }else{
                 face(p,target);
+                // Qualification belongs to this accepted swing, independently
+                // of the duration of the parry glow or invulnerability timer.
+                counterStrike_=counter_>0;
                 guard_=false;counterSafe_=counter_?protection_:0;flash_=counter_?glow_:0;counter_=0;
                 startSwing(0,command_.kind());
             }
@@ -351,7 +361,7 @@ void TrainingPlayer::practice(BattleInputFrame input){
             p.connected=true;contact(0,goal_,heavy?21:9);++hits_;
             if(!heavy)p.stats.volty.meter=std::min(100,p.stats.volty.meter+1);
             if(kind==Exercise::Guard)return finish(2,18);
-            if(kind==Exercise::Counter)return finish(0,18);
+            if(kind==Exercise::Counter)return finish(counterStrike_?0:1,18);
             if(kind==Exercise::Order)return finish(session_.age<wait?3:goal_==goal?0:1,18);
             if(goal_==1)return finish(1,18);
             if(kind==Exercise::Attack&&hits_>=goal)return finish(0,18);

@@ -19,6 +19,7 @@ public:
     void start(Vec3 position,float yaw,Vec3 previousDelta={});
     void stop(){active_=false;}
     bool active()const{return active_;}
+    bool settling()const{return settling_;}
     size_t index()const{return index_;}
     const Waypoint& current()const{return path_.points.at(index_);}
     const Waypoint& first()const{return path_.points.front();}

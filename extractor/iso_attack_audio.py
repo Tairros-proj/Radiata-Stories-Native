@@ -267,7 +267,7 @@ def _spell_release(src, motions, commands):
             yield release['frame_marker']+row['frame_marker'], cue, gain, 0
 
 
-def attacks(src, parameters=None, contacts=None, *, recruits=True):
+def attacks(src, parameters=None, contacts=None, *, recruits=True, effects=None):
     from iso_road_fighters import extra_strikes
     from iso_media import CAST_LIMIT
     # The same actor can be spawned many times. Instance number is not an
@@ -320,6 +320,13 @@ def attacks(src, parameters=None, contacts=None, *, recruits=True):
             else:
                 param = _strike_parameter(record)
             hit = param['parameter_u16_18']
+            if effects is not None:
+                # The parameter that carries damage also owns its ordered
+                # effect requests. Preserve all four slots verbatim, even
+                # when the native handler does not yet interpret the ID.
+                slots = [word for pair in param['effect_pairs'] for word in pair]
+                require(len(slots) == 8, 'Changed technique effect slots')
+                effects[actor,clip] = slots
             if clip in chants:
                 require(hit==65535 and not param['parameter_u8_0f'] and not param['parameter_float_14']
                         and not param['parameter_u16_1a'], 'Support spell cannot deal strike damage')
@@ -451,8 +458,8 @@ def tables(src, wanted):
                 yield SPEECH, ('\n'.join(lines)+'\n').encode()
     if not {ATTACKS, MIXER} & wanted:
         return
-    parameters, contacts = {}, {}
-    rows = list(attacks(src, parameters, contacts))
+    parameters, contacts, effects = {}, {}, {}
+    rows = list(attacks(src, parameters, contacts, effects=effects))
     if ATTACKS in wanted:
         # 39d904..39d9d0 applies the contact hold only when the target
         # or root attacker matches the current player (instance zero).
@@ -462,13 +469,13 @@ def tables(src, wanted):
                 [0xc4a10010, 0x96630006, 0x9663001a, 0xe6800018, 0xc6740018, 0x94420830,
                  0x10430015, 0x94420830, 0x14620009, 0xe434f9c8],
                 'Changed contact impulse, hold parameter or ownership')
-        lines = [f'RADIATA_ATTACK_AUDIO_V3 {len(rows)}']
+        lines = [f'RADIATA_ATTACK_AUDIO_V4 {len(rows)}']
         for actor, clip, hit, cues in rows:
             kind,power,flags,gate,gain = parameters[actor,clip]
             hold,angle,extent = contacts[actor,clip]
             require(0 <= extent <= 1e6, 'Invalid contact impulse')
             lines.append(f'{actor} {clip} {hit} {len(cues)} {kind} {power:.9g} {flags} {gate} {gain} '
-                         f'{hold} {angle} {extent:.9g}')
+                         f'{hold} {angle} {extent:.9g} ' + ' '.join(map(str,effects[actor,clip])))
             lines.extend(f'  {frame} {cue} {volume} {stop}' for frame, cue, volume, stop in cues)
         yield ATTACKS, ('\n'.join(lines)+'\n').encode()
     if MIXER in wanted:
