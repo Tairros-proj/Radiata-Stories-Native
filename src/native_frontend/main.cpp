@@ -897,7 +897,7 @@ int wmain(int argc,wchar_t** argv){
             if(!debugModal&&titleReady&&!input.pressed&&!input.held&&!mouse.activate&&!mouse.back&&!mouse.steps&&
                (testUpdate||GetForegroundWindow()==window.handle)){
                 auto tag=updates.poll();
-                if(testUpdate&&updateStep<2)tag=std::string(frontend::ReleaseCheck::current)+".1";
+                if(testUpdate&&updateStep<2)tag="preview-2099.01.01";
                 if(tag){
                     offered=*tag;updatePrompt.open();updateTick=sessionTick;
                     navigation.clear();navigation.pointer.cancel();mouse={};releasedInput=false;

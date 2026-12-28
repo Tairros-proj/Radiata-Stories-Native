@@ -1,0 +1,391 @@
+{
+  "Combat/Effects/Casts/4021-02.rscene": [
+    "2da8c3ad28113d960b2398afb0854885a7bde52693cddb9ac2029669992f1356"
+  ],
+  "Combat/Effects/Casts/4021-03.rscene": [
+    "1265721bc744b0dd1acf7412c5e7eabd0cd0cbcbd231686807006f266d296b5b"
+  ],
+  "Combat/Effects/Casts/4025-02.rscene": [
+    "cefac1fd0ccbf41ecd84f64f026d11e249f1c085bac9d24e76f875563bb5eadf"
+  ],
+  "Combat/Effects/Casts/4025-03.rscene": [
+    "1e618990053bbedc3964b87bafcbb115a2f58a7de3def3cc293ec41779bc0375"
+  ],
+  "Combat/Effects/Casts/4026-02.rscene": [
+    "37f4ce7f698010379d7b070318d5c94e8444197536ca30a97c1a190156039c83"
+  ],
+  "Combat/Effects/Casts/4028-02.rscene": [
+    "c8118fed31061a989646f56bfc04eb28c0256f544b10bf911cb7e6ddfc07e492"
+  ],
+  "Combat/Effects/Casts/4043-01.rscene": [
+    "1b3970e9f40eafc08fc307998f01d5bee76d1d8a51fe36bcb5823b185d15296a"
+  ],
+  "Combat/Effects/Casts/4050-01.rscene": [
+    "f744ca678360f8e7313965e4a4ae133f4b901b0ae0e339a976788af4a8f9f2f6"
+  ],
+  "Combat/Effects/Casts/4052-02.rscene": [
+    "c7371d9303c0aaa6a8b05630a7ad7b9d11912a55366e427658b7cbe6fdfa3e49"
+  ],
+  "Combat/Effects/Casts/4052-03.rscene": [
+    "3c6dc6269ac17cd597ddb509d7d82a42b3acacf08759453b5311b2523557fe38"
+  ],
+  "Combat/Effects/Casts/4074-01.rscene": [
+    "503f21b6744d2db89307c8e118d6875915cd900a79438d6811694bf55dac0f9a"
+  ],
+  "Combat/Effects/Casts/4074-02.rscene": [
+    "ec7bc8537b7bda50ebf451814a0ca1ffa93cc502018342960d02d2fe38a2d780"
+  ],
+  "Combat/Effects/Casts/4097-01.rscene": [
+    "3168aaaa11820c4d6e4fd0f76eada67711fe6964a142fe74152f528f96259b43"
+  ],
+  "Config/ally-volty.txt": [
+    "118e9eb7e77503732107ab6c84f3b058dad6893bff400949dfd5f60544d59ed2"
+  ],
+  "Config/attack-audio.txt": [
+    "471d85dd7a88adef246e7afd8aa7c5e382cc10560ab29b3f3440415e92e19eb2",
+    "9179e96837527248819c11d8f9d653ddfaed01300c0a764329a4192da058af26"
+  ],
+  "Config/attack-vocals.txt": [
+    "886c2924c3300199e0c960ef7af46498ffc7992d7c83f64c85ff3698fb56044f",
+    "e532fcc0e9c3c2f138b8ac1384438c879f8adb52318a47fa72b9277e7dc66384"
+  ],
+  "Config/battle-conditions.txt": [
+    "305faf64f0c01c44d481afbaad0ccd5a7a3053c29900ab52f85d056307e91e2a"
+  ],
+  "Config/combat-audio.txt": [
+    "ab4be41b9de5ab90efb99e2ddd78c7b7eab78abad65287eefe17484c679f2645"
+  ],
+  "Config/dialogue-window-textures.txt": [
+    "0bb2d964bf8726887bcbd9a33220ae72add62e267a323113ee69f4a96fd4941a"
+  ],
+  "Config/duel-casts.txt": [
+    "1fd8780ed2e058b3c99c3c717d2fed872c68378bc2847b4fb256aca331b24dfc",
+    "3e40ba676ac8ac3a72bdac4d8682663b83d4c44d2c635cfa841aa8c4dba6e5bb"
+  ],
+  "Config/duel-effects.txt": [
+    "1fbacb700f55f437a3220ac055df75f267e4baf3a6369bcc63e391cba9a14d6e",
+    "f0b4d45b38a4d43c019c3b5a87561b3c4beb9ed82772571a2b1febdd1a80ae0b"
+  ],
+  "Config/duel-scene-textures.txt": [
+    "baeeacadd159415efdec40d570691d85fe50c17015143e2c9d7480d099b16d89",
+    "fe1b34327e3a9763d3ac504fc026f49e4bed6efb87d03cc3b21d55a31761c01a"
+  ],
+  "Config/earth-story.txt": [
+    "41252cb5dcc611750464ac720e7832b9e797365a2fb7f23bb97de7fc9edb04c6",
+    "eb4378e893b9f0f0bea4580fb1721c61689f10c418f783edbe032e92e3ebfcb2"
+  ],
+  "Config/escort-aim.txt": [
+    "68086ba57639fd03da8e80a6918facbaedc67816b4b37a3bac3fd9a88f0fed36"
+  ],
+  "Config/escort-ambient.txt": [
+    "50999ebb6f4fde23a4aa04211ae96e3b6545d48807f92392f292a372c41f9caa"
+  ],
+  "Config/escort-audio.txt": [
+    "f3cf4f17f98b15b247be12bba78730a3a1403771384d6ffa5b0ad04ce9d88581"
+  ],
+  "Config/escort-cast-motions.txt": [
+    "92e5c13594f678e74402aa12f50b857b81c82c1881925bd3c48da75822ada27b"
+  ],
+  "Config/escort-doors.txt": [
+    "eba21a2d2dea96b468fe07ba40787d004de881a5b6677111fb93e31cc097d798"
+  ],
+  "Config/escort-dynamics.txt": [
+    "b1b089bb07119bcc33dbc223e56f94d15e4069c6ee6d1bf5c5f0820788797164"
+  ],
+  "Config/escort-encounters.txt": [
+    "47e587db9d4571e7c699684751cf0c8618140233a9ce9bc6e4042401336fb659",
+    "6c5128dbf4a9c3d9a5cea7c932db1c3a86249f20bde8742375fc0f74cee239b2"
+  ],
+  "Config/escort-environment.txt": [
+    "5519b5cae41bc26445446992fb7524a732a26daa31b35338a56294486786d97a"
+  ],
+  "Config/escort-events.txt": [
+    "d3b9130b724cda21a5306ba84bbf57a2319101e0e04952cbbc0f4d5784a31f37"
+  ],
+  "Config/escort-faces.txt": [
+    "cf34e7cea7bf10b1aba44ae240f054a7751b99d1e62682c1cf2182f2683219cd"
+  ],
+  "Config/escort-field-music.txt": [
+    "552abbc16ef8e2c31cf1600d375d74de48a0244d2007181b6f05e96b3eae5c55"
+  ],
+  "Config/escort-fields.txt": [
+    "00358d34daed76afb53c8e1611b7c5554a744fa298325f31571e899164df489f"
+  ],
+  "Config/escort-flags.txt": [
+    "5627d1e3d9d4db3151ac1b28d8663d39fd6066906304f31cc9604a40f7ffdcd6"
+  ],
+  "Config/escort-kicks.txt": [
+    "618110f7e7d8598546d274a2ee07240317754e413249a33f425e11397b30e644"
+  ],
+  "Config/escort-knocks.txt": [
+    "cc318decda0f86a8642948fba2cc6cb7bdee4c3ea4b37489aeaf3c5eeff3a73a"
+  ],
+  "Config/escort-models.txt": [
+    "cc725b45400f3c5cdcde125f50df09a5ce39051d1d98028cf51ff3c0f36a3fbf"
+  ],
+  "Config/escort-motion-graphs.txt": [
+    "df61f79fe2b090ca143a7d2e3d4a7a3f7843cdd3f0d8f70a4e20b8440631c76f"
+  ],
+  "Config/escort-populations.txt": [
+    "6cdd1584fa40cd2e713d6e5c778d92bc759ff900307a31f9ef59108e6e85ee41"
+  ],
+  "Config/escort-scene-textures.txt": [
+    "cc425d71bf19cee2acfaa440c2f908ec6189cee5eb2f5c17c5280a1875ff8ff8"
+  ],
+  "Config/escort-shadows.txt": [
+    "27b7533541c7556be3724919bbcc7ed1817634a5f7207f0a0bb7e434e4f89067"
+  ],
+  "Config/escort-speech-markers.txt": [
+    "a96cc4936e335fdccc86ffe10a79b7c15d1d107569d29faea496963a19b3c6da"
+  ],
+  "Config/escort-voices.txt": [
+    "92f9770ebfd968e39f27278f66656144ebf5358a9d616f18f6bf09e0318da7b5"
+  ],
+  "Config/escort-waypoints.txt": [
+    "e5f3b7ee96d98ff14c08adff76f8c6e1b762c61f820f05bec648cd62cd1de501",
+    "ed0fac016c669c75f33e721e04a68f1df1e7a1e70ebab150d976dcea48238127"
+  ],
+  "Config/escort-world.txt": [
+    "f087fd58bb8a53044ea5a11c02c3af7b48c28c83d899097cecdc00bb7df59735"
+  ],
+  "Config/field-cameras.txt": [
+    "8193b1ce89c4354d32a87e9b96eb1b0bdedab7b82d7da8f5f2ef04ed332269f1"
+  ],
+  "Config/field-doors.txt": [
+    "9bdd3c8b6807115aca6b394e0cd994a195ef6e531a2152beea21dfeb8f96fd13"
+  ],
+  "Config/field-equipment.txt": [
+    "8684460a203b1fbb3761ea228aba6afab2b9078ec43414a645b07cab4fe95230"
+  ],
+  "Config/field-events.txt": [
+    "b7d97c1a1d3f349843e13dcceb7356a554a02835790682c52bb89af240375c5e"
+  ],
+  "Config/field-friends-textures.txt": [
+    "122caca95f756c5bccc6446b9391cbc9b397adbab23cb00e9c675b30927bebe8",
+    "cedcb8544f233644acdaf0c77c27dc37c737b453eb575300487ac75e99b2417c"
+  ],
+  "Config/field-item-detail-textures.txt": [
+    "7684bda1f9dd50ae5cce8f90aeb1ef96c5adfeb39e2b49028ede0a81ef5d1127",
+    "d12bb04b6579ff80106674f64649f28dfa131caec3e787837825d6d3c69529d9"
+  ],
+  "Config/field-item-pictures.txt": [
+    "3a52b77a4c17a0c71528aaca92c3dd4dfb1f7a077ab0cd71c33448e3e017b6c2",
+    "5dde8e292ae04bad1123feb9665ed4ee4b0d61474952e564fb99aab09fcbcfad"
+  ],
+  "Config/field-lines.txt": [
+    "5648ef10edd2034bdc1be4da61538791d34b7b23d7f3c074e7a8c0a14835f13e",
+    "f79d98395d8ddc527351a9fcfbe9c1c8453c2a389f6859a3a9ff0f6cbe75d609"
+  ],
+  "Config/field-pages.rdialogue": [
+    "6d124d60113b13add44191081a09c6db942a3872d12e8f93bbb473aa4c5916b8",
+    "fba6707f1f7099d56be2558e7ffc303ab9d6e428b842861ed5d78e33ea42ea94"
+  ],
+  "Config/field-pages.rlayout": [
+    "82a5ce386b55df05e892cf72c2d9998ff3723338511e1c1c7f855509a7fb35e7",
+    "b66cbf9aecff20542f3aca7528afcccd4d3648aa812bcfb65a3ad8bb05ae85cb"
+  ],
+  "Config/field-pages.rtiming": [
+    "06b68d0d6de2528b4b64a396384856750626f29e99d14dd57d3ac9e349d7ab16",
+    "516ce849387c764466d35b8fc6cd68b37e2636f631eabd700bda5b54110c546f"
+  ],
+  "Config/field-pages.txt": [
+    "a60114ca4605b45227ee36b5b24b866c09ea1e9919fe1c15bb97bb50ca8aae19",
+    "d3d2fe4b7f90a807baeba15c5b19882202cac4cc01c02dfe194c1ea2f7695b30"
+  ],
+  "Config/field-portraits.txt": [
+    "3466803566c72ce8a273c391b82bd04bdd6caa34be3a40da1af7d4619cfd64e5"
+  ],
+  "Config/field-rest.txt": [
+    "630dc3750fd2861979aeb59e012b6f3bfdd9080462d3b285cfe6b11867832d76"
+  ],
+  "Config/field-status-gear.txt": [
+    "70e2e179dafe3119dd6ee9eaeb455849dbaf1958c3957951fe8fcfb3150da393",
+    "f84684bac3100a6036da68437fac7276383fe94667c499ea434d5992f2338a3d"
+  ],
+  "Config/field-status-roster.txt": [
+    "6075800d37ac53b0411c09c63f5da0eae2c9a7817a8dd2f20147af7bc9fd2eed",
+    "def519807e3ab9bb97321a904cfd2ffb5d89b7f1fb1853a4b54ddca20a7122d3"
+  ],
+  "Config/field-status-textures.txt": [
+    "f4035294ac816b18e14028df58d48ca0af0f1e63d7e5c202cdbfb29ed91835cb",
+    "f83b8442b17fd27d22dd9a567d884a04918c6b0575d9c3733f108602d23a4991"
+  ],
+  "Config/field-store-textures.txt": [
+    "ad1ce9056d48a39b33442451e3bf649cf327261c0106ea898d3082e5120d6c5e"
+  ],
+  "Config/field-store-ui.txt": [
+    "d94a25fa0b76564bf811d8e46a4e82a6a6c3243ce8cbc0b4921b20a7528ec60d"
+  ],
+  "Config/field-store.txt": [
+    "131d598850fbd875cb3e4f5a643a936bb11655f7f1455323cbe8e621eb742436"
+  ],
+  "Config/field-talk.txt": [
+    "221f8f92675c2541f6a73729b79fd57d81baa339e9455803eb90685cbc8e39af",
+    "cf85942e96fd4411e50a5973740b47959e69a462ed4059c5c4aef24153e666b8"
+  ],
+  "Config/party-decisions.txt": [
+    "91051569c83ac4ee392c4af262cf01391d8f6daf67c5d4990b96fb8df22ed7f2",
+    "a71192b732294ea034af96a7f58cbde8e0ddae3c1bdc4d96f7d62f69917f414b"
+  ],
+  "Config/roadbattle-aim.txt": [
+    "8a77579e6a5dfea5e9bd1ff3f6e03957c8b0b8cf0b911f26241f570760ebd480"
+  ],
+  "Config/roadbattle-audio.txt": [
+    "ae00d673d5ff52bc808c603c3403beccedfdf0cad11afdc422a4e4ccbefa5d97",
+    "dd0be4542181f8bfbf1d70725726df91bb0b51977f2670fd5e9e846e9512358d"
+  ],
+  "Config/roadbattle-calls.txt": [
+    "4634a5da45d28bc3906af694723bc957d8efd87f668a279e3b67bca37b6c04f0"
+  ],
+  "Config/roadbattle-cast-motions.txt": [
+    "971d32e4fe0c4f8e79c6435ea3731c091125645ffed5af6cea89088a409eba7c"
+  ],
+  "Config/roadbattle-casts.txt": [
+    "294bc982ed023f580c590702584e66d61f03e937b6ca06b16cb76fbe082a324e",
+    "ec2f736f1fe973b03e2107555b27e9daffd317084fadb137149b595f1dddbcff"
+  ],
+  "Config/roadbattle-contacts.txt": [
+    "cedf417f9df4f146458d7495b032c51c1dedc26352c19eb7002e025f52e8a360"
+  ],
+  "Config/roadbattle-decisions.txt": [
+    "3356e292af49ab6aa723c16ae5e4e8a006f56fe39389a8275996289d903d4e2a"
+  ],
+  "Config/roadbattle-dynamics.txt": [
+    "f9807b86decd94ba51c0896e146345662c9d0b502b8e5a37b7c5f55ff5f13ae5"
+  ],
+  "Config/roadbattle-effects.txt": [
+    "0758b68fd324ae32d168990b6c2fb2da40c54c81185d5b1c261c7eda156ad812",
+    "b8bdb14918e310afab464e2602c3162f3ccbb07367859d976f80dcda6f0a6c6e"
+  ],
+  "Config/roadbattle-environment.txt": [
+    "d4b4e922b59045ed8a1cd05cf7e0ed8a5a5a45ea0254fd839d34dc1982f77b46"
+  ],
+  "Config/roadbattle-faces.txt": [
+    "66d3f18b03ee4390bba60816beab01a3579621899872c8205ac4cf9b2402f07f"
+  ],
+  "Config/roadbattle-fighters.txt": [
+    "01a6c778be9fc65e6d358ca6a171ad367076618409be6a1258c5bdebea333fba",
+    "0ce0ba1e072f3aa266593f25a40daa1f5eebe3061be94c2f53076d487f612c89",
+    "934862527d9274aa32841edb0d80f3219c6454caa1de6098ef0a4ad261035be7"
+  ],
+  "Config/roadbattle-hud.txt": [
+    "2765fd66a1620256d347ddc83a2929d70e49b94a4496ea576ebf98ce644f3f98",
+    "cf149ab81f9f0964faa3481944256bc846dbe846f3f5ccbd58aa7f5b61959d25"
+  ],
+  "Config/roadbattle-models.txt": [
+    "7da20f84a3ce827baa43ed20f4dde0722f91e49c31095d5e59b4bacd840a7a19"
+  ],
+  "Config/roadbattle-options.txt": [
+    "87f72123d5d6f5e39013dcd3e1086e608578582228adbb6d81299494d723854f"
+  ],
+  "Config/roadbattle-portraits.txt": [
+    "e5c908273fdb62652374dcd17b44e48207bcf79f17f62db8b2bd9ed4596ca518"
+  ],
+  "Config/roadbattle-reach.txt": [
+    "0875c1261683146ff50d2c3a9a77ae02da2b929f3d976df88206ac5c6fb81427",
+    "a0668c27153317d608f3a811de3689f7ae6c8d58141297b9982e02edf1bdf25c"
+  ],
+  "Config/roadbattle-results.txt": [
+    "dcc6e05904406f110d603c594419714dfbe516e7c3f8d235cbd3a075db7b9d27"
+  ],
+  "Config/roadbattle-scene-textures.txt": [
+    "163af43728411438c1c3748ee8d64cb69fe2aee58b0ce94f33eea9c7a8e09c68",
+    "e661da7b29f4c9c361b80e2e99fffaddad9351951d535241aa2339b37ff7b9c0"
+  ],
+  "Config/roadbattle-shadows.txt": [
+    "ef885bf9f8a3216c0d91dbf82b35bb47d74a3f278108f4c791c5289d1328c943"
+  ],
+  "Config/roadbattle-spawns.txt": [
+    "146f32bf40a38d7a39616d3f3a2db37d9982796f0ce0f6590188f86b0d10041e"
+  ],
+  "Config/roadbattle-speech-rules.txt": [
+    "b415e44e7b0c3986f9b116b2f326538b0ddea9eb8868fd36b9ac71df57dce169"
+  ],
+  "Config/roadbattle-speech.txt": [
+    "f8890b457b6520d2cb8a94c5abf9e6b4f5519a3b4e85d347683a291f3dd875c9"
+  ],
+  "Config/roadbattle-strikes.txt": [
+    "f5f99feb936990200c531dc93403a379a71bc1c01dc7f89a431cb9940ded507c"
+  ],
+  "Config/roadbattle-support.txt": [
+    "289e869b505fb78b27adceff1c5ae3b5c17398bd8ec7e9ef64a4061347a6dc84"
+  ],
+  "Config/roadbattle-textures.txt": [
+    "0f404ad0fd80acda1aca28d11a4510434a633f2c279f8f9dbaae0a82bae60712",
+    "aa00bf06eac52fb230a1215d4fe65e14ac0914246ba438045a714b5e8d75a415"
+  ],
+  "Config/story-routes.txt": [
+    "08a831c4e5fea2d6dc4c2e0e244a0b9c1b41a240f32631027d99f51471cc3f0e",
+    "50332ea15933a408f55bcd9a42f5d130c8a84000b92a8de63edfa244af12748c"
+  ],
+  "Config/trainee-audio.txt": [
+    "4c0444334d1200a6fc604f1ce44f9c5aaf18bcaabea4341e3f7574a9db2c445f"
+  ],
+  "Config/trainee-fields.txt": [
+    "46c3b734dac1a3dbae3b40bc9cdaea8e7872becaf45dcf1235264993bb011113"
+  ],
+  "Config/trainee-notices.txt": [
+    "881c727bd0b64f4d2bdb88e6239d49e0e8b316fe9eacca05a90a942b9266d35f"
+  ],
+  "Config/training-audio.txt": [
+    "27a15b69c9389c1dd8eddb96940f13cea5f178cd3a7c23fcee37c60ed65cf3eb"
+  ],
+  "Config/training-tasks.txt": [
+    "9f71a7b83874f72c81e1bfbba8bf8dffe8bc87d24bfdd778e4cc8db23079585c"
+  ],
+  "Scenes/Arrival/scene.rscene": [
+    "a44a8ac47ca62d47d79968b0de9f9fedb0bc155a490893d0f94c0b55cd2a5c98"
+  ],
+  "Scenes/Departure/event.rscript": [
+    "13862ae72f59aa98c738052c60641fb320ac1f8fad5c2b0e2b241f71a52f2fc5"
+  ],
+  "Scenes/Escort/Motions/field-reactions.rmotion": [
+    "de26b35360f11c414bf20787dd54838cdcbc0f531a52e415c7e81b6003817e54"
+  ],
+  "Scenes/Escort/event.rscript": [
+    "b1a6e9d95a44fdfa52e71692446e46c630bcca031864e68ce3f29f43c28b9e3c",
+    "e5843626df3a4d2b92244a4056973161c985009bc462351ed487c8ddac16c455"
+  ],
+  "Scenes/Escort/scene.rscene": [
+    "4aa92c09d9003cb745de9a43dd90e5ba0de9fba5960de1a248815b61ed8df06f"
+  ],
+  "Scenes/Gate/event.rscript": [
+    "5dea2e5ad845de9203a1bccbeb3a35e2d2a05670e11dfba67c40fd4a6e683403"
+  ],
+  "Scenes/Gate/scene.rscene": [
+    "bf045c89c6265c8a354d12ca542997721dbe18994431bf31a468a0f41acaf431"
+  ],
+  "Scenes/Meeting/event.rscript": [
+    "1eed50471048f86798190265d2410c9f1ede477d7333181445167971171c9541",
+    "8a99a27ac27fe3ed6742a113e64252183b0be44c92f33afc856df928e4413311"
+  ],
+  "Scenes/Opening/event.rscript": [
+    "52a45e89513cdf7fc8207fd95356123978058f83f0a24637e13db7adb448d49e",
+    "a6554132d268c07dc50c42f49d9ddfa31fae18fa6a5845f5f33345e0007b2de0"
+  ],
+  "Scenes/RoadBattle/scene.rscene": [
+    "4899782dab705dd73fde43c79598e518084001866f32ed9cc82a2a727374e9f9"
+  ],
+  "Scenes/Trainee/Movement/actor-0001-model-03.rgraph": [
+    "17ec2bde18dedc8cbf6bb8f35489dc9a5c90b1b141632501554915776b6cac1b"
+  ],
+  "Scenes/Trainee/event.rscript": [
+    "77940472192fbfc7aaf24cbb86545cbba24120ae55945511c04f5bfba8e594c0",
+    "e2d48971a3b496dfb09b5c7a647e233ab658aa58556ca53da43b029c9ea03f04"
+  ],
+  "Scenes/Trainee/scene.rscene": [
+    "67c5bcc1b1cda03916cd27e25307c63991d3da7d538a2ab7039de3313f0dc4e3"
+  ],
+  "Textures/UI/Profiles/custom.png": [
+    "45f93e392ec016e5b64ae825b90bd10569aad9c648d297a8735a513ffecf0829"
+  ],
+  "Textures/UI/Profiles/original.png": [
+    "8862fb8ea2fcf316aa2b86c7a5ca545ed9c3ed96e59a29d086804e7c212f6695"
+  ],
+  "Textures/UI/Profiles/remaster.png": [
+    "9eb3d563d4110ccbedba14c0b201d5569e55eaa5669d34ca6c17529184c3c493"
+  ],
+  "Textures/UI/Profiles/remastered.png": [
+    "341a90446ac2934d85e5d14f8f9d8af9ab29ca3ad2df8a62e8952b1ed618532d"
+  ]
+}

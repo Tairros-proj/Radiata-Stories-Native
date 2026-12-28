@@ -32,7 +32,7 @@ def freeze(dest, work):
         if path.name != 'radiata_slz.dll':
             raise ValueError('Expected radiata_slz.dll')
         cmd.extend(('--add-binary', str(path) + ';.'))
-    for name in ('iso_bindings.json', 'iso_textures.json'):
+    for name in ('iso_bindings.json', 'iso_textures.json', 'asset_history.json'):
         cmd.extend(('--add-data', str(SCRIPTS / name) + ';.'))
     subprocess.run(cmd + [str(SCRIPTS / 'extract_native_assets.py')], check=True, cwd=work)
 

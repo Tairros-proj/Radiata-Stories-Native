@@ -19,7 +19,8 @@ The story includes Earth Valley, the escort back to the castle and the next miss
 ## Files and repairs
 
 - Keep the entire **Native** folder together. Once installation finishes, you no longer need the image to play.
-- Run **Extract Native Assets.cmd** to install everything before playing or restore missing files. Do not run both installers at once. Back up changed files and move them out of **data/Original** before retrying.
+- To update, close the game and installer, back up your installation and merge the new ZIP's **Native** folder into the existing one. Replace the application files but keep your installed data and `.radiata.assets` receipt. Launch as usual. The launcher checks for new or outdated assets and asks for your disc image only when needed.
+- Run **Extract Native Assets.cmd** to install everything before playing or repair missing files. Both paths keep matching assets, back up recognized older versions under `.radiata-backups`, and stop on unrecognized edits. Back up those edits and move them out of **data/Original** before retrying. Do not run both installers at once.
 - Put replacements in **data/Custom** using the same relative paths. See the [custom artwork guide](launcher/ASSET%20GUIDE.txt).
 - Back up **saves** and **settings.txt** before changing installations. Do not redistribute your disc image or generated game data.
 

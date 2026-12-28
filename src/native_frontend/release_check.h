@@ -9,7 +9,7 @@ namespace radiata::frontend {
 // Both calls run on the menu thread. Only the worker touches the network.
 class ReleaseCheck {
 public:
-    static constexpr std::string_view current="preview-2026.12.28";
+    static constexpr std::string_view current="preview-2026.12.28.1";
     void start()noexcept;
     std::optional<std::string> poll()noexcept;
     static std::wstring page(std::string_view tag);

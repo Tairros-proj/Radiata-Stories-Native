@@ -18,6 +18,7 @@ import uuid
 from progressive_bundles import bundles
 from native_disc_input import verified_image
 from extract_radiata_resources import DISC_BYTES
+import asset_upgrade
 
 STATE = '.radiata-play'
 MARKER = 'unfinished'
@@ -177,7 +178,7 @@ def next_job(queue, groups, request, normalized):
     return eligible[choose([queue[i] for i in eligible], groups, request)]
 
 
-def schedule(api,package,rows,jobs,source,stage,todo,missing,status):
+def schedule(api,package,rows,jobs,source,stage,todo,missing,status,updates):
     workers=min(2,api.worker_limit())
     for name in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'):
         os.environ[name]='1'
@@ -221,7 +222,7 @@ def schedule(api,package,rows,jobs,source,stage,todo,missing,status):
                 future.result()
                 # convert already checks names, sizes, hashes and links.
                 # Never publish a partial file or announce an incomplete tier.
-                api.publish(package,stage,batch)
+                api.publish(package,stage,batch,updates,rows)
                 missing-=batch
                 status.update(missing)
                 print(f'Published {len(batch)} verified files in {time.monotonic()-before:.1f}s.',flush=True)
@@ -237,32 +238,45 @@ def install(api,package,rows,jobs,source,token):
         raise ValueError('Manifest does not contain a complete boot profile')
     with api.session(package,rows) as stage, Progress(api,package,token,groups,len(rows)) as status:
         base=api.checked_path(package,'data/Original')
-        pending=set(rows)
-        if base.exists():
-            for key in rows:
-                path=base/key
-                if path.exists():
-                    if not api.matches(path,rows[key]):
-                        raise ValueError('Existing files will NOT be overwritten: '+key)
-                    pending.remove(key)
-        todo=api.recover(stage,pending,rows)
         size=DISC_BYTES if source.suffix.lower()=='.chd' else 0
-        need=size+sum(rows[k]['bytes'] for k in todo)+768*1024**2
-        if shutil.disk_usage(package).free<need:
-            raise OSError(f'Not enough free space. Allow {need/1024**3:.1f} GiB for setup.')
+        def reserve(todo):
+            need=size+sum(rows[k]['bytes'] for k in todo)+768*1024**2
+            if shutil.disk_usage(package).free<need:
+                raise OSError(f'Not enough free space. Allow {need/1024**3:.1f} GiB for setup.')
+        existing=base.exists()
+        if existing:
+            # Never consider an old file ready solely because it exists.
+            # Verify/repair boot first, leaving ALL remaining groups gated.
+            boot=groups['boot']
+            pending,updates=asset_upgrade.inventory(api,package,{k:rows[k] for k in boot})
+            todo=api.recover(stage,pending,rows,subset=boot)
+        else:
+            pending,updates=set(rows),{}
+            todo=api.recover(stage,pending,rows)
+        reserve(todo)
         mark=marker(api,package)
         if not mark.exists():
             with mark.open('xb') as f:
                 f.write(b'Radiata first play 1')
         base.mkdir(parents=True,exist_ok=True)
+        if existing:
+            if todo:
+                api.convert(package,source,stage,SimpleNamespace(__name__='iso_boot'),todo,rows)
+            api.publish(package,stage,pending,updates,rows)
+            unverified=rows.keys()-boot
+            status.update(unverified)
+            pending,updates=asset_upgrade.inventory(api,package,{k:rows[k] for k in unverified})
+            todo=api.recover(stage,pending,rows)
+            reserve(todo)
         resumed=pending-todo
-        api.publish(package,stage,resumed)
+        api.publish(package,stage,resumed,updates,rows)
         pending-=resumed
         status.update(pending)
-        schedule(api,package,rows,jobs,source,stage,todo,pending,status)
+        schedule(api,package,rows,jobs,source,stage,todo,pending,status,updates)
         if pending:
             raise ValueError('Unfinished conversion: '+min(pending))
         api.verify(base,rows,rows)
+        asset_upgrade.record(api,package,rows)
         finish(api,package)
         status.update(pending,verified=True)
         print(f'Installed and verified all {len(rows)} files in {time.monotonic()-status.started:.1f}s.',flush=True)

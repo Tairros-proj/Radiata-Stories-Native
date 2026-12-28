@@ -16,6 +16,7 @@ import traceback
 
 from iso_source import digest
 from native_disc_input import verified_image
+import asset_upgrade
 
 FROZEN = getattr(sys, 'frozen', False)
 DEFAULT = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parents[1] / 'Native'
@@ -52,7 +53,7 @@ def checked_path(root, name, scanned=None):
     return path
 
 
-def manifest(package):
+def manifest(package, *, absent=None):
     data = json.loads(checked_path(package, 'package.json').read_text(encoding='utf-8-sig'))
     if data['format'] != 'radiata-native-frontend-v2':
         raise ValueError('Not a supported Native package')
@@ -60,7 +61,9 @@ def manifest(package):
     scanned = {}
     for row in data['files']:
         path = row['path']
-        checked_path(package, path, scanned)
+        actual = checked_path(package, path, scanned)
+        if absent is not None and path.startswith(PREFIX) and not scanned.get(actual, False):
+            absent.add(path[len(PREFIX):])
         if (path.casefold() in seen or not re.fullmatch('[0-9a-f]{64}', row['sha256'])
                 or type(row['bytes']) is not int or row['bytes'] < 0):
             raise ValueError(f'Invalid or duplicate file in package.json: {path}')
@@ -174,13 +177,17 @@ def select_disc():
         raise OSError(f'Windows file picker error {error}. Drag a CHD or ISO onto Extract Native Assets.cmd.')
     return ''
 
-def publish(package, stage, pending):
+def publish(package, stage, pending, updates=None, rows=None):
     base = checked_path(package, 'data/Original')
     base.parent.mkdir(exist_ok=True)
     if not base.exists():
         stage.rename(base)
         return
     for key in sorted(pending):
+        if updates and key in updates:
+            asset_upgrade.replace_verified(sys.modules[__name__], package, stage / key,
+                                            key, updates[key], rows[key])
+            continue
         dst = checked_path(package, PREFIX + key)
         dst.parent.mkdir(parents=True, exist_ok=True)
         # No overwrite even if a second installer ran while we were converting.
@@ -345,12 +352,14 @@ def session(package, rows):
         root.rmdir()
 
 
-def recover(stage, pending, rows):
+def recover(stage, pending, rows, *, subset=None):
     resumed = set()
     for path in _safe_files(stage):
         key = path.relative_to(stage).as_posix()
         if key not in rows:
             raise ValueError(f'Unexpected file in extraction cache: {key}. Move it aside first.')
+        if subset is not None and key not in subset:
+            continue
         if key in pending and matches(path, rows[key]):
             resumed.add(key)
         else:
@@ -494,7 +503,9 @@ def rebuild(package, rows, jobs, iso, stage, pending, *, pause_after=None):
 
 def run(args):
     package = args.package.resolve(strict=True)
-    rows = {r['path'][len(PREFIX):]: r for r in manifest(package) if r['path'].startswith(PREFIX)}
+    absent = set() if getattr(args, 'assess', False) else None
+    rows = {r['path'][len(PREFIX):]: r for r in manifest(package, absent=absent)
+            if r['path'].startswith(PREFIX)}
     if not rows:
         raise ValueError('No Original files declared in package.json')
     base = package / PREFIX
@@ -504,6 +515,20 @@ def run(args):
         verify(base, rows, rows)
         print('All Original files verified.')
         return
+    api = sys.modules[__name__]
+    if getattr(args, 'assess', False):
+        from progressive_install import marker
+        # Exit 10 means the launcher needs a disc. Failures are not installs.
+        # manifest() has already inspected the paths. The progressive worker
+        # owns the full hash pass whenever any requested file is missing.
+        if absent or marker(api, package).exists():
+            return 10
+        with session(package, rows):
+            pending, _ = asset_upgrade.inventory(api, package, rows)
+            if pending or marker(api, package).exists():
+                return 10
+            asset_upgrade.record(api, package, rows)
+        return 0
     if FROZEN and not (args.check_recipes or args.check_changes):
         import iso_media
         iso_media.converter()
@@ -532,16 +557,11 @@ def run(args):
                     rebuild(package, rows, jobs, iso, stage, changed)
         print(f'All recipes accounted for; {len(changed)} new/changed assets rebuilt and verified.')
         return
-    existing = base.exists()
-    pending = {key for key in rows if not (base / key).exists()} if existing else set(rows)
-    try:
-        verify(base, rows, rows.keys() - pending)
-    except ValueError as err:
-        raise ValueError(f'{err}\nExisting files will NOT be overwritten. Back up the listed files '
-                         'and move them out of Original, then run again.') from err
+    pending, updates = asset_upgrade.inventory(api, package, rows)
     from progressive_install import marker,finish
     incomplete=marker(sys.modules[__name__],package).exists()
     if not pending and not incomplete:
+        asset_upgrade.record(api, package, rows)
         print('All Original files are present and verified. No changes needed.')
         return
     selected = args.iso or select_disc()
@@ -564,10 +584,11 @@ def run(args):
                 if todo:
                     rebuild(package, rows, jobs, iso, stage, todo, pause_after=getattr(args,'pause_after',None))
         print('All conversions verified. Installing...', flush=True)
-        publish(package, stage, pending)
-    verify(base, rows, rows)
-    if incomplete:
-        finish(sys.modules[__name__],package)
+        publish(package, stage, pending, updates, rows)
+        verify(base, rows, rows)
+        asset_upgrade.record(api, package, rows)
+        if incomplete:
+            finish(api, package)
     print(f'Installed {len(pending):,} files in {time.monotonic() - started:.1f}s. '
           f'All {len(rows):,} verified. You can launch the game now.')
 
@@ -670,6 +691,7 @@ def main():
     parser.add_argument('--pause-after', type=int, metavar='FILES',
                         help='pause at the first completed group after this many new files')
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--assess', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--progressive',metavar='TOKEN',help=argparse.SUPPRESS)
     modes.add_argument('--verify', action='store_true', help='only verify installed assets')
     modes.add_argument('--check-recipes', action='store_true', help='check converter coverage without an ISO')
@@ -677,15 +699,15 @@ def main():
                        help='rebuild and verify only changed assets in a temporary directory')
     args = parser.parse_args()
     try:
-        audit = args.verify or args.check_changes or args.check_recipes
+        audit = args.verify or args.check_changes or args.check_recipes or args.assess
         with nullcontext() if audit else install_log(args.package.resolve(strict=True)):
             try:
-                run(args)
+                return run(args)
             except KeyboardInterrupt:
                 print('Paused. Run again with the same disc to resume verified work.', flush=True)
                 return 130
     except Exception as error:
-        print(f'Extraction error: {error}', file=sys.stderr)
+        print(f'Extraction error: {error}', file=sys.stdout if args.assess else sys.stderr)
         return 1
     return 0
 

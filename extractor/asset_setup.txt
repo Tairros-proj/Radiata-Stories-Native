@@ -32,17 +32,21 @@ Remove personal folder names before sharing; do not share disc or game files.
 
 The installer rebuilds just the assets this build uses. It verifies the disc,
 converts the files and checks them against package.json before installation.
-Run it again to restore missing files. It never overwrites a changed file.
-Move any reported changed files to a safe backup location before retrying.
+Run it again to repair missing files. It replaces only verified earlier
+versions, saving them in .radiata-backups first. Unknown edits are not
+overwritten. Move any reported edits to a safe backup before retrying.
 Put artwork replacements in data\Custom, mirroring data\Original.
 Keep optional mod ZIPs in the separate Mods folder. Manage them in Settings.
 
 Updates: the title menu checks the public GitHub release once per launch.
-Choosing Yes opens the download page. Nothing is installed automatically.
-For a new release, extract the ZIP to a separate folder, run its installer
-with your own disc image, and keep the previous installation as a backup.
-Close the game before copying saves, settings.txt, Mods or data\Custom.
-Do not copy the old data\Original over the new installation.
+Choosing Yes opens the download page. Close the game and installer, back
+up your installation, then merge the new ZIP's Native folder into your
+existing Native folder, replacing the application files. Do not delete
+data, saves, Mods, settings or the .radiata.assets receipt.
+Launch as usual. When the required asset list changes, the launcher checks
+the existing files once and asks for your CHD or ISO only if setup is needed.
+It keeps matching files and converts just the missing and outdated ones.
+After interruption, relaunch and select your image again to resume.
 
 No separate Python, emulator, analysis dumps or prior game installation needed.
 To check an installation without changing it, open a terminal in this folder:
